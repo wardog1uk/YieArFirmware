@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kff-core",
+    "crates/kff-hal",
+    "firmware",
+    "xtask",
+]
+default-members = [
+    "crates/kff-core",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Zlib"
+authors = ["YieArFlash Contributors"]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false
+debug = 0
+overflow-checks = false

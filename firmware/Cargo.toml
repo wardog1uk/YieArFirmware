@@ -1,0 +1,15 @@
+[package]
+name = "yiearflash-firmware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "yiearflash"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+kff-core = { path = "../crates/kff-core" }
+kff-hal = { path = "../crates/kff-hal" }

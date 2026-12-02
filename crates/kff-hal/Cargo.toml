@@ -1,0 +1,12 @@
+[package]
+name = "kff-hal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kff-core = { path = "../kff-core" }
+
+[lib]
+name = "kff_hal"
+path = "src/lib.rs"
