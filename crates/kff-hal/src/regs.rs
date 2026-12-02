@@ -15,6 +15,16 @@ pub unsafe fn write_reg(addr: u32, val: u32) {
 }
 
 #[inline(always)]
+pub unsafe fn write_reg16(addr: u32, val: u16) {
+    write_volatile(addr as *mut u16, val);
+}
+
+#[inline(always)]
+pub unsafe fn write_reg8(addr: u32, val: u8) {
+    write_volatile(addr as *mut u8, val);
+}
+
+#[inline(always)]
 pub unsafe fn modify_reg(addr: u32, clear_mask: u32, set_mask: u32) {
     let cur = read_reg(addr);
     write_reg(addr, (cur & !clear_mask) | set_mask);
@@ -44,7 +54,19 @@ pub fn nop() {
     }
 }
 
-/// Cortex-M4F System Control Space registers.
+#[inline(always)]
+pub unsafe fn disable_irq() {
+    #[cfg(target_arch = "arm")]
+    core::arch::asm!("cpsid i", options(nomem, nostack, preserves_flags));
+}
+
+#[inline(always)]
+pub unsafe fn enable_irq() {
+    #[cfg(target_arch = "arm")]
+    core::arch::asm!("cpsie i", options(nomem, nostack, preserves_flags));
+}
+
+/// Cortex-M4F System Control Space, NVIC, and DWT registers.
 pub mod scs {
     pub const SYSTICK_CTRL: u32 = 0xE000_E010;
     pub const SYSTICK_LOAD: u32 = 0xE000_E014;
@@ -53,7 +75,13 @@ pub mod scs {
     pub const SYSTICK_CTRL_ENABLE: u32 = 1 << 0;
     pub const SYSTICK_CTRL_COUNTFLAG: u32 = 1 << 16;
 
+    pub const NVIC_ISER0: u32 = 0xE000_E100;
+    pub const NVIC_IPR_BASE: u32 = 0xE000_E400;
+
     pub const SCB_VTOR: u32 = 0xE000_ED08;
+    pub const SCB_AIRCR: u32 = 0xE000_ED0C;
+    pub const SCB_AIRCR_SYSRESETREQ: u32 = 0x05FA_0004;
+
     pub const COREDEBUG_DEMCR: u32 = 0xE000_EDFC;
     pub const COREDEBUG_DEMCR_TRCENA: u32 = 1 << 24;
 
@@ -63,7 +91,43 @@ pub mod scs {
 
     pub const DWT_CTRL: u32 = 0xE000_1000;
     pub const DWT_CYCCNT: u32 = 0xE000_1004;
+    pub const DWT_COMP0: u32 = 0xE000_1020;
+    pub const DWT_COMP1: u32 = 0xE000_1030;
+    pub const DWT_COMP2: u32 = 0xE000_1040;
     pub const DWT_CTRL_CYCCNTENA: u32 = 1 << 0;
+}
+
+/// STM32F405 IRQ numbers (offset by +16 inside the Cortex-M4 vector table).
+pub mod irq {
+    pub const EXTI4_IRQN: u8 = 10;
+    pub const TIM1_CC_IRQN: u8 = 27;
+
+    pub const EXTI4_VEC_INDEX: usize = 16 + EXTI4_IRQN as usize;
+    pub const TIM1_CC_VEC_INDEX: usize = 16 + TIM1_CC_IRQN as usize;
+
+    /// Sets NVIC priority (`0..=15`, shifted into upper 4 bits per STM32F4 implementation).
+    #[inline]
+    pub unsafe fn set_priority(irqn: u8, priority_0_to_15: u8) {
+        super::write_reg8(super::scs::NVIC_IPR_BASE + irqn as u32, priority_0_to_15 << 4);
+    }
+
+    /// Enables an NVIC external interrupt (`0..=31`).
+    #[inline]
+    pub unsafe fn enable(irqn: u8) {
+        super::write_reg(super::scs::NVIC_ISER0, 1u32 << irqn);
+    }
+}
+
+/// Requests a Cortex-M4 system reset via `SCB->AIRCR`.
+pub fn system_reset() -> ! {
+    unsafe {
+        dsb();
+        write_reg(scs::SCB_AIRCR, scs::SCB_AIRCR_SYSRESETREQ);
+        dsb();
+    }
+    loop {
+        nop();
+    }
 }
 
 /// STM32F405 RCC registers (`0x4002_3800`).
@@ -97,6 +161,7 @@ pub mod rcc {
     pub const AHB1ENR_CRCEN: u32 = 1 << 12;
 
     pub const APB1ENR_PWREN: u32 = 1 << 28;
+    pub const APB2ENR_TIM1EN: u32 = 1 << 0;
     pub const APB2ENR_SYSCFGEN: u32 = 1 << 14;
 }
 
@@ -121,7 +186,50 @@ pub mod flash {
 pub mod syscfg {
     pub const BASE: u32 = 0x4001_3800;
     pub const MEMRMP: u32 = BASE + 0x00;
+    pub const EXTICR2: u32 = BASE + 0x0C;
     pub const MEMRMP_SRAM1: u32 = 0x03;
+}
+
+/// STM32F405 EXTI registers (`0x4001_3C00`).
+pub mod exti {
+    pub const BASE: u32 = 0x4001_3C00;
+    pub const IMR: u32 = BASE + 0x00;
+    pub const RTSR: u32 = BASE + 0x08;
+    pub const FTSR: u32 = BASE + 0x0C;
+    pub const PR: u32 = BASE + 0x14;
+
+    pub const LINE4: u32 = 1 << 4;
+}
+
+/// STM32F405 TIM1 advanced timer registers (`0x4001_0000`, 168 MHz clock).
+pub mod tim1 {
+    pub const BASE: u32 = 0x4001_0000;
+    pub const CR1: u32 = BASE + 0x00;
+    pub const SMCR: u32 = BASE + 0x08;
+    pub const DIER: u32 = BASE + 0x0C;
+    pub const SR: u32 = BASE + 0x10;
+    pub const CCMR1: u32 = BASE + 0x18;
+    pub const CCMR2: u32 = BASE + 0x1C;
+    pub const CCER: u32 = BASE + 0x20;
+    pub const CNT: u32 = BASE + 0x24;
+    pub const PSC: u32 = BASE + 0x28;
+    pub const CCR1: u32 = BASE + 0x34;
+    pub const CCR2: u32 = BASE + 0x38;
+    pub const CCR3: u32 = BASE + 0x3C;
+    pub const CCR4: u32 = BASE + 0x40;
+
+    pub const CR1_CEN: u32 = 1 << 0;
+    pub const SMCR_SMS_RESET: u32 = 0b100;
+    pub const SMCR_TS_TI1FP1: u32 = 0b101 << 4;
+    pub const DIER_CC3IE: u32 = 1 << 3;
+    pub const SR_CC1IF: u32 = 1 << 1;
+    pub const SR_CC3IF: u32 = 1 << 3;
+    pub const CCMR1_CC1S_TI1: u32 = 0b01;
+    pub const CCMR1_CC2S_TI1: u32 = 0b10 << 8;
+    pub const CCMR2_OC3M_ACTIVE: u32 = 0b001 << 4;
+    pub const CCER_CC1E: u32 = 1 << 0;
+    pub const CCER_CC1P: u32 = 1 << 1;
+    pub const CCER_CC2E: u32 = 1 << 4;
 }
 
 /// STM32F405 GPIO port registers.
@@ -138,4 +246,6 @@ pub mod gpio {
     pub const IDR: u32 = 0x10;
     pub const ODR: u32 = 0x14;
     pub const BSRR: u32 = 0x18;
+    pub const AFRL: u32 = 0x20;
+    pub const AFRH: u32 = 0x24;
 }

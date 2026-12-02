@@ -1,0 +1,144 @@
+//! C64 expansion port control signals, cartridge modes, and PAL/NTSC timing calculations.
+//!
+//! Pinned to `firmware/stm32f4xx/c64_interface.{h,c}` @ `c531db3779295cda2582294aabb6c3ff654b1e48`.
+
+/// Bitmasks on STM32 `GPIOA->IDR` for C64 control bus and cartridge buttons.
+pub mod ctrl {
+    /// `R/W` line on `PA0` (`1` = C64 read, `0` = C64 write).
+    pub const WRITE: u32 = 1 << 0;
+    /// `/IO1` (`$DE00..$DEFF`, active low) on `PA1`.
+    pub const IO1: u32 = 1 << 1;
+    /// `/IO2` (`$DF00..$DFFF`, active low) on `PA2`.
+    pub const IO2: u32 = 1 << 2;
+    /// `BA` (Bus Available, `1` = CPU owns bus, `0` = VIC-II badline) on `PA3`.
+    pub const BA: u32 = 1 << 3;
+    /// Physical Menu button (active high) on `PA4`.
+    pub const MENU_BTN: u32 = 1 << 4;
+    /// Physical Special/Freeze button (active high) on `PA5`.
+    pub const SPECIAL_BTN: u32 = 1 << 5;
+    /// `/ROML` (`$8000..$9FFF`, active low) on `PA6`.
+    pub const ROML: u32 = 1 << 6;
+    /// `/ROMH` (`$A000..$BFFF` or `$E000..$FFFF`, active low) on `PA7`.
+    pub const ROMH: u32 = 1 << 7;
+}
+
+/// C64 expansion port `/EXROM` and `/GAME` cartridge mapping state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CartMode {
+    /// `/EXROM=1, /GAME=1` — Cartridge disabled (normal C64 memory map).
+    None,
+    /// `/EXROM=0, /GAME=1` — 8 KB ROM at `$8000..$9FFF`.
+    Mode8k,
+    /// `/EXROM=0, /GAME=0` — 16 KB ROM at `$8000..$BFFF`.
+    Mode16k,
+    /// `/EXROM=1, /GAME=0` — Ultimax mode (`$8000..$9FFF` ROML, `$E000..$FFFF` ROMH).
+    Ultimax,
+}
+
+/// Cartridge control update requested by a mapper during a bus cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CartControlUpdate {
+    pub mode: CartMode,
+    pub led_on: bool,
+}
+
+/// Detected C64 video/clock standard derived from `TIM1->CCR1` (`PHI2` period in 168 MHz ticks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoStandard {
+    /// NTSC C64 (~1.023 MHz, `TIM1->CCR1` typically 161..=164, `< 167`).
+    Ntsc,
+    /// PAL C64 (~0.985 MHz, `TIM1->CCR1` typically 168..=169, `>= 167`).
+    Pal,
+}
+
+/// Valid `TIM1->CCR1` range (168 MHz ticks per `PHI2` cycle) for lock detection.
+pub const VALID_PHI2_MIN_TICKS: u16 = 160;
+pub const VALID_PHI2_MAX_TICKS: u16 = 170;
+pub const NTSC_THRESHOLD_TICKS: u16 = 167;
+
+/// Allowed user `phi2_offset` adjustment range (in 168 MHz CPU cycles).
+pub const PHI2_OFFSET_MIN: i8 = -20;
+pub const PHI2_OFFSET_MAX: i8 = 20;
+
+/// Cycle-accurate `TIM1`/`DWT` timing points for the IRQ-driven CPU bus handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BusTiming {
+    pub ccr3_irq: u32,
+    pub phi2_high: u32,
+    pub phi2_low: u32,
+    pub comp2_offset: u32,
+}
+
+pub const fn is_valid_phi2_period(ccr1_ticks: u16) -> bool {
+    ccr1_ticks >= VALID_PHI2_MIN_TICKS && ccr1_ticks <= VALID_PHI2_MAX_TICKS
+}
+
+pub const fn classify_video_standard(ccr1_ticks: u16) -> VideoStandard {
+    if ccr1_ticks < NTSC_THRESHOLD_TICKS {
+        VideoStandard::Ntsc
+    } else {
+        VideoStandard::Pal
+    }
+}
+
+pub const fn clamp_phi2_offset(offset: i8) -> i8 {
+    if offset > PHI2_OFFSET_MAX {
+        PHI2_OFFSET_MAX
+    } else if offset < PHI2_OFFSET_MIN {
+        PHI2_OFFSET_MIN
+    } else {
+        offset
+    }
+}
+
+/// Computes `TIM1->CCR3` and `DWT->COMP0..2` cycle targets for the IRQ-driven bus handler.
+/// Values pinned to `firmware/stm32f4xx/c64_interface.h:121-128`.
+pub const fn compute_bus_timing(std: VideoStandard, phi2_offset: i8) -> BusTiming {
+    let off = clamp_phi2_offset(phi2_offset) as i32;
+    let (base_high, base_int, base_low) = match std {
+        VideoStandard::Ntsc => (98i32, 98 - 42, 147i32),
+        VideoStandard::Pal => (102i32, 102 - 43, 153i32),
+    };
+    BusTiming {
+        ccr3_irq: (base_int + off) as u32,
+        phi2_high: (base_high + off) as u32,
+        phi2_low: (base_low + off) as u32,
+        comp2_offset: (-off) as u32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_pal_and_ntsc_periods() {
+        assert!(!is_valid_phi2_period(159));
+        assert!(is_valid_phi2_period(160));
+        assert!(is_valid_phi2_period(170));
+        assert!(!is_valid_phi2_period(171));
+
+        assert_eq!(classify_video_standard(163), VideoStandard::Ntsc);
+        assert_eq!(classify_video_standard(166), VideoStandard::Ntsc);
+        assert_eq!(classify_video_standard(167), VideoStandard::Pal);
+        assert_eq!(classify_video_standard(169), VideoStandard::Pal);
+    }
+
+    #[test]
+    fn computes_exact_kff_timing_with_clamped_offset() {
+        let pal = compute_bus_timing(VideoStandard::Pal, 0);
+        assert_eq!(pal.ccr3_irq, 59);
+        assert_eq!(pal.phi2_high, 102);
+        assert_eq!(pal.phi2_low, 153);
+
+        let ntsc = compute_bus_timing(VideoStandard::Ntsc, 0);
+        assert_eq!(ntsc.ccr3_irq, 56);
+        assert_eq!(ntsc.phi2_high, 98);
+        assert_eq!(ntsc.phi2_low, 147);
+
+        let clamped_hi = compute_bus_timing(VideoStandard::Pal, 99);
+        assert_eq!(clamped_hi.phi2_high, 122);
+        let clamped_lo = compute_bus_timing(VideoStandard::Ntsc, -99);
+        assert_eq!(clamped_lo.phi2_high, 78);
+    }
+}

@@ -1,0 +1,81 @@
+; Standard ca65 long-branch macro package (self-contained for sandboxed builds)
+
+.macro jeq Target
+        .if .match(Target, 0)
+        .elseif .def(Target) .and .const((*-2)-(Target)) .and ((*+2)-(Target) <= 127) .and ((Target)-(*+2) <= 127)
+            beq Target
+        .else
+            bne *+5
+            jmp Target
+        .endif
+.endmacro
+
+.macro jne Target
+        .if .match(Target, 0)
+        .elseif .def(Target) .and .const((*-2)-(Target)) .and ((*+2)-(Target) <= 127) .and ((Target)-(*+2) <= 127)
+            bne Target
+        .else
+            beq *+5
+            jmp Target
+        .endif
+.endmacro
+
+.macro jmi Target
+        .if .match(Target, 0)
+        .elseif .def(Target) .and .const((*-2)-(Target)) .and ((*+2)-(Target) <= 127) .and ((Target)-(*+2) <= 127)
+            bmi Target
+        .else
+            bpl *+5
+            jmp Target
+        .endif
+.endmacro
+
+.macro jpl Target
+        .if .match(Target, 0)
+        .elseif .def(Target) .and .const((*-2)-(Target)) .and ((*+2)-(Target) <= 127) .and ((Target)-(*+2) <= 127)
+            bpl Target
+        .else
+            bmi *+5
+            jmp Target
+        .endif
+.endmacro
+
+.macro jcs Target
+        .if .match(Target, 0)
+        .elseif .def(Target) .and .const((*-2)-(Target)) .and ((*+2)-(Target) <= 127) .and ((Target)-(*+2) <= 127)
+            bcs Target
+        .else
+            bcc *+5
+            jmp Target
+        .endif
+.endmacro
+
+.macro jcc Target
+        .if .match(Target, 0)
+        .elseif .def(Target) .and .const((*-2)-(Target)) .and ((*+2)-(Target) <= 127) .and ((Target)-(*+2) <= 127)
+            bcc Target
+        .else
+            bcs *+5
+            jmp Target
+        .endif
+.endmacro
+
+.macro jvs Target
+        .if .match(Target, 0)
+        .elseif .def(Target) .and .const((*-2)-(Target)) .and ((*+2)-(Target) <= 127) .and ((Target)-(*+2) <= 127)
+            bvs Target
+        .else
+            bvc *+5
+            jmp Target
+        .endif
+.endmacro
+
+.macro jvc Target
+        .if .match(Target, 0)
+        .elseif .def(Target) .and .const((*-2)-(Target)) .and ((*+2)-(Target) <= 127) .and ((Target)-(*+2) <= 127)
+            bvc Target
+        .else
+            bvs *+5
+            jmp Target
+        .endif
+.endmacro

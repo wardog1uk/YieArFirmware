@@ -1,0 +1,286 @@
+//! Cycle-exact C64 expansion port interface for STM32F405RGT6 (KungFuFlash Rev 1/2).
+//!
+//! Pinned to `firmware/stm32f4xx/c64_interface.{h,c}` @ `c531db3779295cda2582294aabb6c3ff654b1e48`.
+
+use core::sync::atomic::{compiler_fence, Ordering};
+
+use kff_core::bus::{
+    classify_video_standard, compute_bus_timing, ctrl, is_valid_phi2_period, CartControlUpdate,
+    CartMode, VideoStandard,
+};
+
+use crate::clock::delay_us;
+use crate::gpio;
+use crate::regs::{
+    disable_irq, dsb, enable_irq, exti, gpio as g, irq, modify_reg, rcc, read_reg, scs, syscfg,
+    tim1, write_reg, write_reg16, write_reg8,
+};
+
+const PC13_LED_ON: u32 = 1 << (13 + 16);
+const PC13_LED_OFF: u32 = 1 << 13;
+const PC14_GAME_HIGH: u32 = 1 << 14;
+const PC14_GAME_LOW: u32 = 1 << (14 + 16);
+const PC15_EXROM_HIGH: u32 = 1 << 15;
+const PC15_EXROM_LOW: u32 = 1 << (15 + 16);
+
+const PA15_RESET_ASSERT: u32 = 1 << 15;
+const PA15_RESET_RELEASE: u32 = 1 << (15 + 16);
+
+/// Configures `TIM1` on `PA8` (AF1) to track `PHI2`, plus `EXTI4` on `PA4` for the Menu button.
+/// Call after `clock::configure_system_clocks()` and `gpio::init_safe_pins()`.
+pub fn init_interface() {
+    unsafe {
+        // --- TIM1 on PA8 (AF1 = TIM1_CH1) ---
+        modify_reg(rcc::APB2ENR, 0, rcc::APB2ENR_TIM1EN);
+        dsb();
+
+        // PA8 alternate function 1 (TIM1_CH1)
+        modify_reg(g::GPIOA_BASE + g::AFRH, 0xF, 0x1);
+        modify_reg(g::GPIOA_BASE + g::MODER, 0b11 << 16, 0b10 << 16);
+
+        write_reg(tim1::PSC, 0);
+        // IC1 and IC2 both mapped on TI1 (PA8)
+        write_reg(tim1::CCMR1, tim1::CCMR1_CC1S_TI1 | tim1::CCMR1_CC2S_TI1);
+        // TI1FP1 active on falling edge (period reset), TI1FP2 on rising edge (duty cycle)
+        write_reg(
+            tim1::CCER,
+            tim1::CCER_CC1P | tim1::CCER_CC1E | tim1::CCER_CC2E,
+        );
+        // Reset counter on TI1FP1 falling edge
+        write_reg(tim1::SMCR, tim1::SMCR_TS_TI1FP1 | tim1::SMCR_SMS_RESET);
+
+        // Initial CC3 compare & CC4 overflow mark
+        write_reg(tim1::CCR3, 52);
+        write_reg(tim1::CCR4, 0xFFFF);
+        write_reg(tim1::CCMR2, tim1::CCMR2_OC3M_ACTIVE);
+        write_reg(tim1::DIER, 0);
+
+        // TIM1_CC_IRQn at highest priority (0)
+        irq::set_priority(irq::TIM1_CC_IRQN, 0);
+        irq::enable(irq::TIM1_CC_IRQN);
+
+        // Start TIM1 free-running counter
+        write_reg(tim1::CR1, tim1::CR1_CEN);
+
+        // --- EXTI4 on PA4 (Menu button rising edge, lowest priority 15) ---
+        modify_reg(exti::RTSR, 0, exti::LINE4);
+        modify_reg(exti::FTSR, exti::LINE4, 0);
+        modify_reg(syscfg::EXTICR2, 0xF, 0); // EXTI4 = PA4
+        write_reg(exti::PR, exti::LINE4);
+        irq::set_priority(irq::EXTI4_IRQN, 15);
+        irq::enable(irq::EXTI4_IRQN);
+    }
+}
+
+/// Enables the `EXTI4` physical Menu button interrupt (`PA4` rising edge).
+pub fn enable_menu_button_irq() {
+    unsafe {
+        write_reg(exti::PR, exti::LINE4);
+        modify_reg(exti::IMR, 0, exti::LINE4);
+    }
+}
+
+/// Clears a pending `EXTI4` interrupt flag and returns `true` if `PA4` triggered it.
+#[inline(always)]
+pub fn take_menu_button_irq() -> bool {
+    unsafe {
+        if (read_reg(exti::PR) & exti::LINE4) != 0 {
+            write_reg(exti::PR, exti::LINE4);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Hot-swaps the `TIM1_CC_IRQHandler` entry (index 43) directly in remapped SRAM1 (`0x0000_0000`).
+pub fn install_bus_handler(handler: unsafe extern "C" fn()) {
+    unsafe {
+        let vec_table = 0x0000_0000 as *mut u32;
+        core::ptr::write_volatile(vec_table.add(irq::TIM1_CC_VEC_INDEX), handler as usize as u32);
+        dsb();
+    }
+}
+
+/// Applies `/GAME`, `/EXROM`, and status LED state in a single atomic `GPIOC->BSRR` store.
+#[inline(always)]
+pub fn set_cart_control(update: CartControlUpdate) {
+    let mode_bits = match update.mode {
+        CartMode::None => PC15_EXROM_HIGH | PC14_GAME_HIGH,
+        CartMode::Mode8k => PC15_EXROM_LOW | PC14_GAME_HIGH,
+        CartMode::Mode16k => PC15_EXROM_LOW | PC14_GAME_LOW,
+        CartMode::Ultimax => PC15_EXROM_HIGH | PC14_GAME_LOW,
+    };
+    let led_bit = if update.led_on {
+        PC13_LED_ON
+    } else {
+        PC13_LED_OFF
+    };
+    unsafe {
+        write_reg(g::GPIOC_BASE + g::BSRR, mode_bits | led_bit);
+    }
+}
+
+/// Drives C64 data bus (`PC0..PC7`) as outputs with `byte`, leaving `PC8..PC15` untouched.
+#[inline(always)]
+pub unsafe fn data_bus_write(byte: u8) {
+    write_reg16(g::GPIOC_BASE + g::MODER, 0x5555);
+    write_reg8(g::GPIOC_BASE + g::ODR, byte);
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Releases C64 data bus (`PC0..PC7`) back to high-Z input as fast as possible.
+#[inline(always)]
+pub unsafe fn data_bus_input() {
+    write_reg16(g::GPIOC_BASE + g::MODER, 0x0000);
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Asserts (`true`) or releases (`false`) C64 `/RESET` via `PA15`.
+#[inline]
+pub fn set_reset(asserted: bool) {
+    unsafe {
+        if asserted {
+            write_reg(g::GPIOA_BASE + g::BSRR, PA15_RESET_ASSERT);
+            delay_us(200);
+        } else {
+            write_reg(g::GPIOA_BASE + g::BSRR, PA15_RESET_RELEASE);
+        }
+    }
+}
+
+/// Reads the most recently measured `PHI2` period in 168 MHz timer ticks (`TIM1->CCR1`).
+#[inline]
+pub fn phi2_period_ticks() -> u16 {
+    unsafe { read_reg(tim1::CCR1) as u16 }
+}
+
+/// Classifies the attached C64 as PAL or NTSC based on `TIM1->CCR1`.
+#[inline]
+pub fn video_standard() -> VideoStandard {
+    classify_video_standard(phi2_period_ticks())
+}
+
+/// Blocks until 100 consecutive valid `PHI2` clock cycles are observed (blinking LED if absent).
+pub fn wait_valid_clock() -> VideoStandard {
+    let mut valid_count = 0u32;
+    let mut led_ticks = 0u32;
+    while valid_count < 100 {
+        let sr = unsafe { read_reg(tim1::SR) };
+        let ccr1 = phi2_period_ticks();
+        if (sr & tim1::SR_CC1IF) == 0 || !is_valid_phi2_period(ccr1) {
+            valid_count = 0;
+        } else {
+            valid_count += 1;
+        }
+
+        led_ticks += 1;
+        if led_ticks > 15_000 {
+            led_ticks = 0;
+            gpio::led_toggle();
+        }
+        delay_us(2);
+    }
+    gpio::led_on();
+    video_standard()
+}
+
+/// Disables the `TIM1` C64 bus interrupt and ensures the data bus is released.
+#[inline]
+pub fn disable_bus() {
+    unsafe {
+        write_reg(tim1::DIER, 0);
+        write_reg(tim1::SR, 0);
+        let _ = read_reg(tim1::SR);
+        data_bus_input();
+    }
+}
+
+/// Synchronizes `TIM1` to `PHI2`, programs `DWT->COMP0..2`, enables `TIM1_CC_IRQn`, and releases `/RESET`.
+pub fn enable_bus_and_release_reset(phi2_offset: i8) -> VideoStandard {
+    let std = wait_valid_clock();
+    let timing = compute_bus_timing(std, phi2_offset);
+    unsafe {
+        write_reg(tim1::CCR3, timing.ccr3_irq);
+        write_reg(scs::DWT_COMP0, timing.phi2_high);
+        write_reg(scs::DWT_COMP1, timing.phi2_low);
+        write_reg(scs::DWT_COMP2, timing.comp2_offset);
+
+        compiler_fence(Ordering::SeqCst);
+        disable_irq();
+
+        // Sync to next CC3 edge before enabling IRQ
+        write_reg(tim1::SR, 0);
+        while (read_reg(tim1::SR) & tim1::SR_CC3IF) == 0 {}
+        write_reg(tim1::SR, 0);
+        write_reg(tim1::DIER, tim1::DIER_CC3IE);
+
+        // Release C64 /RESET synchronously with bus handler start
+        write_reg(g::GPIOA_BASE + g::BSRR, PA15_RESET_RELEASE);
+        enable_irq();
+    }
+    std
+}
+
+/// Disables the bus handler and holds the C64 in reset.
+pub fn disable_and_reset() {
+    disable_bus();
+    set_reset(true);
+}
+
+/// Exact 3-cycle-per-iteration wait loop matching `c64_interface.h:108-118`.
+#[inline(always)]
+fn wait_until_cycle(cnt: u32, until: u32) {
+    let mut rem = cnt.wrapping_sub(until);
+    #[cfg(target_arch = "arm")]
+    unsafe {
+        core::arch::asm!(
+            "1:",
+            "adds {0}, {0}, #3",
+            "ble 1b",
+            inout(reg) rem,
+            options(nomem, nostack)
+        );
+    }
+    let _ = rem;
+}
+
+/// Zero-overhead trait implemented by IRQ-driven C64 cartridge mappers.
+pub trait CpuBusMapper {
+    fn on_read(&mut self, control: u32, addr: u16) -> Option<u8>;
+    fn on_write(&mut self, control: u32, addr: u16, data: u8);
+}
+
+/// Executes one cycle-exact C64 CPU half-cycle inside `TIM1_CC_IRQHandler`.
+///
+/// Must be called exclusively from a priority-0 `TIM1_CC` interrupt handler so no
+/// lower-priority IRQ can disturb sampling or data-bus release timing.
+#[inline(always)]
+pub unsafe fn run_cpu_bus_cycle<M: CpuBusMapper>(mapper: &mut M) {
+    let phi2_high = read_reg(scs::DWT_COMP0);
+    compiler_fence(Ordering::SeqCst);
+
+    // Clear TIM1 interrupt flag early so the next cycle is never delayed
+    write_reg(tim1::SR, 0);
+    let cnt = read_reg(tim1::CNT);
+    write_reg(scs::DWT_CYCCNT, cnt);
+    compiler_fence(Ordering::SeqCst);
+
+    // Wait for PHI2 high window
+    wait_until_cycle(cnt, phi2_high);
+    let addr = read_reg(g::GPIOB_BASE + g::IDR) as u16;
+    let control = read_reg(g::GPIOA_BASE + g::IDR);
+    compiler_fence(Ordering::SeqCst);
+
+    if (control & ctrl::WRITE) != 0 {
+        if let Some(byte) = mapper.on_read(control, addr) {
+            data_bus_write(byte);
+            let phi2_low = read_reg(scs::DWT_COMP1);
+            while read_reg(scs::DWT_CYCCNT) < phi2_low {}
+            data_bus_input();
+        }
+    } else {
+        let data = read_reg(g::GPIOC_BASE + g::IDR) as u8;
+        mapper.on_write(control, addr, data);
+    }
+}

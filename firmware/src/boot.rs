@@ -1,6 +1,7 @@
 //! Bare-metal STM32F405RGT6 startup, SRAM1 code copy/remap, and 98-entry vector table.
 
 use core::arch::naked_asm;
+use kff_hal::regs::irq;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -13,6 +14,7 @@ pub union Vector {
 extern "C" {
     static _estack: u32;
     fn kff_main() -> !;
+    fn EXTI4_IRQHandler();
 }
 
 /// Default trap for unhandled exceptions/interrupts.
@@ -131,6 +133,10 @@ pub static VECTOR_TABLE: [Vector; 98] = {
     table[9] = ZERO;
     table[10] = ZERO;
     table[13] = ZERO;
+    // Physical Menu button (PA4 -> EXTI4, index 26)
+    table[irq::EXTI4_VEC_INDEX] = Vector {
+        handler: EXTI4_IRQHandler,
+    };
     // Reserved STM32F405 IRQ slots:
     // IRQ 61, 62 (indices 77, 78) and IRQ 78, 79 (indices 94, 95)
     table[77] = ZERO;
