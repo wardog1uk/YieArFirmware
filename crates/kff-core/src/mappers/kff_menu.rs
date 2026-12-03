@@ -1,4 +1,4 @@
-//! Pure, host-testable KungFuFlash/YieArFlash Launcher & Mailbox cartridge mapper.
+//! Pure, host-testable KungFuFlash/YieArFirmware Launcher & Mailbox cartridge mapper.
 //!
 //! Uses `AtomicU8` interior mutability for the 256-byte mailbox RAM and raw-pointer
 //! volatile byte accesses for the 64 KB `dat_buffer`, so thread-mode firmware code and

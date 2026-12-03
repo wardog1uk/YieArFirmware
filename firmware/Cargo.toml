@@ -1,11 +1,11 @@
 [package]
-name = "yiearflash-firmware"
+name = "yiearfirmware"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "yiearflash"
+name = "yiearfirmware"
 path = "src/main.rs"
 test = false
 bench = false

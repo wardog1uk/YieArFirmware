@@ -121,9 +121,9 @@ mod tests {
     }
 
     #[test]
-    fn accepts_valid_yiearflash_and_stock_images() {
+    fn accepts_valid_yiearfirmware_and_stock_images() {
         let yiear = make_valid_upd(b"Kung Fu Flash Y0.1 ");
-        let info = validate_upd(&yiear, true).expect("YieArFlash .upd must pass on NTSC");
+        let info = validate_upd(&yiear, true).expect("YieArFirmware .upd must pass on NTSC");
         assert_eq!(info.name_bytes(), b"Kung Fu Flash Y0.1 ");
         assert_eq!(info.initial_sp, ESTACK);
         assert_eq!(info.reset_handler, 0x0000_0195);

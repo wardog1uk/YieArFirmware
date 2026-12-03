@@ -3,7 +3,7 @@ CA65 := ca65
 LD65 := ld65
 
 BUILD_DIR := build
-TARGET := $(BUILD_DIR)/yiearflash_launcher.bin
+TARGET := $(BUILD_DIR)/yiearfirmware_launcher.bin
 
 OBJS := \
 	$(BUILD_DIR)/crt0.o \
@@ -30,7 +30,7 @@ $(BUILD_DIR)/comm.o: src/comm.s | $(BUILD_DIR)
 	$(CA65) -t c64 -Iinclude -o $@ $<
 
 $(TARGET): $(OBJS) ld.crt.cfg
-	$(LD65) -o $@ -m $(BUILD_DIR)/yiearflash_launcher.map -C ld.crt.cfg $(OBJS)
+	$(LD65) -o $@ -m $(BUILD_DIR)/yiearfirmware_launcher.map -C ld.crt.cfg $(OBJS)
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -1,4 +1,4 @@
-; YieArFlash Milestone 1 C64 Launcher Startup & Ultimax Trampoline
+; YieArFirmware Milestone 1 C64 Launcher Startup & Ultimax Trampoline
 ;
 ; Self-contained startup requiring no external cc65 c64.lib.
 

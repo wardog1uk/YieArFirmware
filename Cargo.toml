@@ -15,7 +15,7 @@ default-members = [
 version = "0.1.0"
 edition = "2021"
 license = "Zlib"
-authors = ["YieArFlash Contributors"]
+authors = ["YieArFirmware Contributors"]
 
 [profile.release]
 opt-level = "z"

@@ -208,7 +208,7 @@ subeq0sp:
         pla
         rts
 
-; --- KFF / YieArFlash $DE00..$DE09 Mailbox Routines ---
+; --- KFF / YieArFirmware $DE00..$DE09 Mailbox Routines ---
 
 ; uint8_t __fastcall__ kff_read_id(void);
 _kff_read_id:

@@ -1,4 +1,4 @@
-/* YieArFlash Milestone 1 Minimal Launcher & Bus Timing Verification UI */
+/* YieArFirmware Milestone 1 Minimal Launcher & Bus Timing Verification UI */
 
 #include "types.h"
 
@@ -70,7 +70,7 @@ static void draw_header(uint8_t id_val, uint8_t ram_ok)
 
     c64_chrout(CH_CYAN);
     print_str("========================================\n");
-    print_str("     YieArFlash v0.1 (Milestone 1)      \n");
+    print_str("    YieArFirmware v0.1 (Milestone 1)    \n");
     print_str("========================================\n\n");
 
     c64_chrout(CH_WHITE);

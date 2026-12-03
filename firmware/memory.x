@@ -1,5 +1,5 @@
 /*
- * YieArFlash Linker Script for STM32F405RGT6 (KungFuFlash Rev 1/2)
+ * YieArFirmware Linker Script for STM32F405RGT6 (KungFuFlash Rev 1/2)
  *
  * Physical memory map (ST RM0090):
  *   - Internal Flash: 1 MB @ 0x0800_0000

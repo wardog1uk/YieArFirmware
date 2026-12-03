@@ -9,7 +9,7 @@ use kff_core::memory_map::{CCMRAM_SIZE, FIRMWARE_SIZE, LAUNCHER_SIZE, MIN_STACK_
 use kff_core::upd::validate_upd;
 
 const TARGET_TRIPLE: &str = "thumbv7em-none-eabihf";
-const UPD_OUTPUT_NAME: &str = "YieArFlash_v0.1.upd";
+const UPD_OUTPUT_NAME: &str = "YieArFirmware_v0.1.upd";
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -36,7 +36,7 @@ fn build_firmware(root: &Path) -> Result<PathBuf, String> {
             .args([
                 "build",
                 "-p",
-                "yiearflash-firmware",
+                "yiearfirmware",
                 "--target",
                 TARGET_TRIPLE,
                 "--release",
@@ -47,7 +47,7 @@ fn build_firmware(root: &Path) -> Result<PathBuf, String> {
         .join("target")
         .join(TARGET_TRIPLE)
         .join("release")
-        .join("yiearflash"))
+        .join("yiearfirmware"))
 }
 
 fn build_launcher(root: &Path) -> Result<PathBuf, String> {
@@ -57,7 +57,7 @@ fn build_launcher(root: &Path) -> Result<PathBuf, String> {
             .arg("all"),
         "make (launcher)",
     )?;
-    Ok(root.join("launcher/build/yiearflash_launcher.bin"))
+    Ok(root.join("launcher/build/yiearfirmware_launcher.bin"))
 }
 
 fn print_size_report(fw: &elf::ExtractedFirmware, launcher_size: usize) {
@@ -69,7 +69,7 @@ fn print_size_report(fw: &elf::ExtractedFirmware, launcher_size: usize) {
     let mut sram1_dat_used = 0u32;
     let mut sram2_scratch_used = 0u32;
 
-    println!("\n=== YieArFlash Resource Budget ===");
+    println!("\n=== YieArFirmware Resource Budget ===");
     println!(
         "{:<18} {:>10} {:>10} {:>10}",
         "Section", "VMA", "Size (B)", "Kind"
@@ -155,7 +155,7 @@ fn cmd_build_upd() -> Result<(), String> {
     let _info_ntsc = validate_upd(&upd, true)
         .map_err(|e| format!("UPD validation failed (NTSC): {e:?}"))?;
 
-    let fw_bin_path = root.join("target").join("yiearflash_fw.bin");
+    let fw_bin_path = root.join("target").join("yiearfirmware_fw.bin");
     let upd_path = root.join("target").join(UPD_OUTPUT_NAME);
     fs::write(&fw_bin_path, &fw.padded_48k)
         .map_err(|e| format!("Failed writing {}: {e}", fw_bin_path.display()))?;
@@ -181,8 +181,8 @@ fn cmd_size() -> Result<(), String> {
         .join("target")
         .join(TARGET_TRIPLE)
         .join("release")
-        .join("yiearflash");
-    let launcher_path = root.join("launcher/build/yiearflash_launcher.bin");
+        .join("yiearfirmware");
+    let launcher_path = root.join("launcher/build/yiearfirmware_launcher.bin");
 
     let elf_bytes = fs::read(&elf_path).map_err(|_| {
         format!(
