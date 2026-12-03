@@ -10,8 +10,10 @@ use kff_core::mappers::kff_menu::KffMenuState;
 use kff_core::protocol::{cmd, reply, StatusPacket};
 use kff_hal::{c64_bus, clock, gpio, regs};
 
-/// Mailbox state residing in zero-wait-state CCMRAM `.bss` (256 bytes).
-static mut KFF_MENU: KffMenuState = KffMenuState::new();
+/// Interrupt-safe mailbox state residing in zero-wait-state CCMRAM `.bss` (256 bytes).
+/// Shared via `&KFF_MENU` (backed by `AtomicU8` interior mutability) between `kff_main`
+/// and the priority-0 `TIM1_CC` bus ISR without overlapping `&mut` references.
+static KFF_MENU: KffMenuState = KffMenuState::new();
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -34,20 +36,20 @@ pub unsafe extern "C" fn EXTI4_IRQHandler() {
 }
 
 struct LauncherBusContext<'a> {
-    menu: &'a mut KffMenuState,
-    dat: &'a mut [u8; kff_core::memory_map::SRAM1_DAT_SIZE],
+    menu: &'a KffMenuState,
+    dat: *mut u8,
     rom: &'a [u8; kff_core::memory_map::LAUNCHER_SIZE],
 }
 
 impl c64_bus::CpuBusMapper for LauncherBusContext<'_> {
     #[inline(always)]
     fn on_read(&mut self, control: u32, addr: u16) -> Option<u8> {
-        self.menu.on_read(control, addr, self.rom, self.dat)
+        unsafe { self.menu.on_read(control, addr, self.rom, self.dat) }
     }
 
     #[inline(always)]
     fn on_write(&mut self, control: u32, addr: u16, data: u8) {
-        if let Some(update) = self.menu.on_write(control, addr, data, self.dat) {
+        if let Some(update) = unsafe { self.menu.on_write(control, addr, data, self.dat) } {
             c64_bus::set_cart_control(update);
         }
     }
@@ -57,14 +59,14 @@ impl c64_bus::CpuBusMapper for LauncherBusContext<'_> {
 #[no_mangle]
 pub unsafe extern "C" fn kff_menu_bus_handler() {
     let mut ctx = LauncherBusContext {
-        menu: &mut *core::ptr::addr_of_mut!(KFF_MENU),
-        dat: memory::dat_buffer_mut(),
+        menu: &KFF_MENU,
+        dat: memory::dat_buffer_ptr(),
         rom: memory::launcher_rom(),
     };
     c64_bus::run_cpu_bus_cycle(&mut ctx);
 }
 
-fn wait_for_reply(menu: &mut KffMenuState, expected_cmd: u8) -> u8 {
+fn wait_for_reply(menu: &KffMenuState, expected_cmd: u8) -> u8 {
     loop {
         if let Some(r) = menu.poll_reply(expected_cmd) {
             return r;
@@ -86,10 +88,10 @@ pub extern "C" fn kff_main() -> ! {
     let _warm_menu_boot = memory::take_menu_signature();
 
     // Anchor CCMRAM_CRT pool symbol for resource budget tracking
-    let _ = core::hint::black_box(core::ptr::addr_of!(memory::CRT_RAM_BUF));
+    let _ = core::hint::black_box(memory::CRT_RAM_BUF.as_ptr());
 
-    let menu = unsafe { &mut *core::ptr::addr_of_mut!(KFF_MENU) };
-    let dat = unsafe { memory::dat_buffer_mut() };
+    let menu = &KFF_MENU;
+    let dat = memory::dat_buffer_ptr();
 
     menu.init();
     c64_bus::set_cart_control(CartControlUpdate {
@@ -122,13 +124,13 @@ pub extern "C" fn kff_main() -> ! {
             fw_version: 0x01,
         };
         menu.set_write_ptr(0);
-        menu.stm_write_fifo(dat, &pkt.to_bytes());
+        unsafe { menu.stm_write_fifo(dat, &pkt.to_bytes()) };
         menu.set_command(cmd::STATUS);
 
         match wait_for_reply(menu, cmd::STATUS) {
             reply::PING => {
                 let mut rx = [0u8; 1];
-                menu.stm_read_fifo(dat, &mut rx);
+                unsafe { menu.stm_read_fifo(dat, &mut rx) };
                 ping_count = ping_count.wrapping_add(1);
                 last_echo = rx[0] ^ 0x5A;
             }
