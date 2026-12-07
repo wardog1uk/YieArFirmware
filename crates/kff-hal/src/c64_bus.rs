@@ -6,7 +6,7 @@ use core::sync::atomic::{compiler_fence, Ordering};
 
 use kff_core::bus::{
     classify_video_standard, compute_bus_timing, ctrl, is_valid_phi2_period, CartControlUpdate,
-    CartMode, VideoStandard,
+    CartMode, VideoStandard, WRITE_SAMPLE_LEAD,
 };
 
 use crate::clock::delay_us;
@@ -248,6 +248,14 @@ fn wait_until_cycle(cnt: u32, until: u32) {
 /// Zero-overhead trait implemented by IRQ-driven C64 cartridge mappers.
 pub trait CpuBusMapper {
     fn on_read(&mut self, control: u32, addr: u16) -> Option<u8>;
+
+    /// Fast pre-filter evaluated at `phi2_high` before waiting for write data to settle.
+    /// Return `false` for writes this mapper ignores so unrelated C64 RAM writes exit early.
+    #[inline(always)]
+    fn accepts_write(&self, _control: u32, _addr: u16) -> bool {
+        true
+    }
+
     fn on_write(&mut self, control: u32, addr: u16, data: u8);
 }
 
@@ -279,7 +287,10 @@ pub unsafe fn run_cpu_bus_cycle<M: CpuBusMapper>(mapper: &mut M) {
             while read_reg(scs::DWT_CYCCNT) < phi2_low {}
             data_bus_input();
         }
-    } else {
+    } else if mapper.accepts_write(control, addr) {
+        // 6510 write data (t_MDS) settles late in PHI2 high; wait before latching D0..D7.
+        let write_sample = read_reg(scs::DWT_COMP1).wrapping_sub(WRITE_SAMPLE_LEAD);
+        while read_reg(scs::DWT_CYCCNT) < write_sample {}
         let data = read_reg(g::GPIOC_BASE + g::IDR) as u8;
         mapper.on_write(control, addr, data);
     }

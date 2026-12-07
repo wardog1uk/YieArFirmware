@@ -60,6 +60,14 @@ pub const NTSC_THRESHOLD_TICKS: u16 = 167;
 pub const PHI2_OFFSET_MIN: i8 = -20;
 pub const PHI2_OFFSET_MAX: i8 = 20;
 
+/// Lead time (in 168 MHz cycles) before `phi2_low` (`DWT->COMP1`) at which C64 CPU
+/// write data (`D0..D7`) is sampled.
+///
+/// Sampling at `phi2_low - WRITE_SAMPLE_LEAD` (~145 PAL / ~139 NTSC ticks) sits well
+/// past the MOS 6510/8500 write data delay (`t_MDS` <= 200-225 ns) while staying safely
+/// before the `PHI2` falling edge and leaving ~80 cycles for `on_write`.
+pub const WRITE_SAMPLE_LEAD: u32 = 8;
+
 /// Cycle-accurate `TIM1`/`DWT` timing points for the IRQ-driven CPU bus handler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BusTiming {
@@ -67,6 +75,14 @@ pub struct BusTiming {
     pub phi2_high: u32,
     pub phi2_low: u32,
     pub comp2_offset: u32,
+}
+
+impl BusTiming {
+    /// Returns the `DWT->CYCCNT` target for latching C64 write data (`D0..D7`).
+    #[inline(always)]
+    pub const fn phi2_write_sample(&self) -> u32 {
+        self.phi2_low - WRITE_SAMPLE_LEAD
+    }
 }
 
 pub const fn is_valid_phi2_period(ccr1_ticks: u16) -> bool {
@@ -140,5 +156,17 @@ mod tests {
         assert_eq!(clamped_hi.phi2_high, 122);
         let clamped_lo = compute_bus_timing(VideoStandard::Ntsc, -99);
         assert_eq!(clamped_lo.phi2_high, 78);
+    }
+
+    #[test]
+    fn write_sample_point_sits_after_phi2_high_and_before_phi2_low() {
+        for std in [VideoStandard::Pal, VideoStandard::Ntsc] {
+            for off in [PHI2_OFFSET_MIN, 0, PHI2_OFFSET_MAX] {
+                let t = compute_bus_timing(std, off);
+                let ws = t.phi2_write_sample();
+                assert!(ws > t.phi2_high + 30, "write sample too close to phi2_high");
+                assert!(ws < t.phi2_low, "write sample must precede phi2_low");
+            }
+        }
     }
 }

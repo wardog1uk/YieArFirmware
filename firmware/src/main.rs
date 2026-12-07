@@ -5,7 +5,7 @@ mod boot;
 mod memory;
 
 use core::panic::PanicInfo;
-use kff_core::bus::{CartControlUpdate, CartMode, VideoStandard};
+use kff_core::bus::{ctrl, CartControlUpdate, CartMode, VideoStandard};
 use kff_core::mappers::kff_menu::KffMenuState;
 use kff_core::protocol::{cmd, reply, StatusPacket};
 use kff_hal::{c64_bus, clock, gpio, regs};
@@ -45,6 +45,11 @@ impl c64_bus::CpuBusMapper for LauncherBusContext<'_> {
     #[inline(always)]
     fn on_read(&mut self, control: u32, addr: u16) -> Option<u8> {
         unsafe { self.menu.on_read(control, addr, self.rom, self.dat) }
+    }
+
+    #[inline(always)]
+    fn accepts_write(&self, control: u32, _addr: u16) -> bool {
+        (control & ctrl::IO1) == 0
     }
 
     #[inline(always)]
