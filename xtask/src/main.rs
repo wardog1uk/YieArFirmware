@@ -10,6 +10,7 @@ use kff_core::upd::validate_upd;
 
 const TARGET_TRIPLE: &str = "thumbv7em-none-eabihf";
 const UPD_OUTPUT_NAME: &str = "YieArFirmware_v0.1.upd";
+const PRG_OUTPUT_NAME: &str = "yiearfirmware_launcher.prg";
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -58,6 +59,16 @@ fn build_launcher(root: &Path) -> Result<PathBuf, String> {
         "make (launcher)",
     )?;
     Ok(root.join("launcher/build/yiearfirmware_launcher.bin"))
+}
+
+fn build_launcher_prg(root: &Path) -> Result<PathBuf, String> {
+    run_checked(
+        Command::new("make")
+            .current_dir(root.join("launcher"))
+            .arg("prg"),
+        "make prg (launcher)",
+    )?;
+    Ok(root.join("launcher/build").join(PRG_OUTPUT_NAME))
 }
 
 fn print_size_report(fw: &elf::ExtractedFirmware, launcher_size: usize) {
@@ -175,6 +186,33 @@ fn cmd_build_upd() -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_build_prg() -> Result<(), String> {
+    let root = workspace_root();
+    let prg_src = build_launcher_prg(&root)?;
+    let prg_bytes =
+        fs::read(&prg_src).map_err(|e| format!("Failed reading {}: {e}", prg_src.display()))?;
+    if prg_bytes.len() < 2 || prg_bytes[0] != 0x01 || prg_bytes[1] != 0x08 {
+        return Err(format!(
+            "Invalid PRG header in {} (expected $0801 load address)",
+            prg_src.display()
+        ));
+    }
+
+    let target_dir = root.join("target");
+    fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", target_dir.display()))?;
+    let prg_out = target_dir.join(PRG_OUTPUT_NAME);
+    fs::write(&prg_out, &prg_bytes)
+        .map_err(|e| format!("Failed writing {}: {e}", prg_out.display()))?;
+
+    println!(
+        "Built launcher PRG: {} ({} bytes, load $0801)",
+        prg_out.display(),
+        prg_bytes.len()
+    );
+    Ok(())
+}
+
 fn cmd_size() -> Result<(), String> {
     let root = workspace_root();
     let elf_path = root
@@ -200,8 +238,9 @@ fn main() -> ExitCode {
     let arg = env::args().nth(1);
     let result = match arg.as_deref() {
         Some("build-upd") => cmd_build_upd(),
+        Some("build-prg") => cmd_build_prg(),
         Some("size") => cmd_size(),
-        _ => Err("Usage: cargo xtask <build-upd|size>".to_string()),
+        _ => Err("Usage: cargo xtask <build-upd|build-prg|size>".to_string()),
     };
 
     match result {
