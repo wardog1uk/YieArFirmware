@@ -125,6 +125,10 @@ pub fn set_cart_control(update: CartControlUpdate) {
 }
 
 /// Drives C64 data bus (`PC0..PC7`) as outputs with `byte`, leaving `PC8..PC15` untouched.
+///
+/// # Safety
+/// Must only be called during a valid C64 read cycle when no other device drives `D0..D7`,
+/// and must be paired with [`data_bus_input`] before `PHI2` goes low to prevent bus contention.
 #[inline(always)]
 pub unsafe fn data_bus_write(byte: u8) {
     // Load ODR before enabling output drivers so stale bus data is never driven onto D0..D7.
@@ -134,6 +138,9 @@ pub unsafe fn data_bus_write(byte: u8) {
 }
 
 /// Releases C64 data bus (`PC0..PC7`) back to high-Z input as fast as possible.
+///
+/// # Safety
+/// `GPIOC` peripheral clock must be enabled.
 #[inline(always)]
 pub unsafe fn data_bus_input() {
     write_reg16(g::GPIOC_BASE + g::MODER, 0x0000);
@@ -265,8 +272,10 @@ pub trait CpuBusMapper {
 
 /// Executes one cycle-exact C64 CPU half-cycle inside `TIM1_CC_IRQHandler`.
 ///
-/// Must be called exclusively from a priority-0 `TIM1_CC` interrupt handler so no
-/// lower-priority IRQ can disturb sampling or data-bus release timing.
+/// # Safety
+/// Must be called exclusively from a priority-0 `TIM1_CC` interrupt handler after
+/// [`init_interface`] and [`enable_bus_and_release_reset`] have initialized `TIM1`, `DWT`,
+/// and `GPIOA..C`, so no lower-priority IRQ can disturb sampling or data-bus release timing.
 #[inline(always)]
 pub unsafe fn run_cpu_bus_cycle<M: CpuBusMapper>(mapper: &mut M) {
     let phi2_high = read_reg(scs::DWT_COMP0);

@@ -21,6 +21,12 @@ pub struct KffMenuState {
     kff_ram: [AtomicU8; 256],
 }
 
+impl Default for KffMenuState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl KffMenuState {
     pub const fn new() -> Self {
         #[allow(clippy::declare_interior_mutable_const)]

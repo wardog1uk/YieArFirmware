@@ -25,6 +25,9 @@ fn panic(_info: &PanicInfo) -> ! {
 }
 
 /// Physical Menu button (`PA4` rising edge, NVIC priority 15): cleanly resets C64 and STM32 back to menu.
+///
+/// # Safety
+/// Invoked directly by the Cortex-M4 NVIC vector table on `EXTI4` interrupts; must not be called manually.
 #[no_mangle]
 pub unsafe extern "C" fn EXTI4_IRQHandler() {
     if c64_bus::take_menu_button_irq() {
@@ -61,6 +64,10 @@ impl c64_bus::CpuBusMapper for LauncherBusContext<'_> {
 }
 
 /// Priority-0 `TIM1_CC_IRQHandler` serving the 16 KB Launcher ROM and `$DE00..$DEFF` mailbox.
+///
+/// # Safety
+/// Invoked directly by the Cortex-M4 NVIC vector table on `TIM1_CC` interrupts after
+/// `KFF_MENU` and `c64_bus` initialization; must not be called manually.
 #[no_mangle]
 pub unsafe extern "C" fn kff_menu_bus_handler() {
     let mut ctx = LauncherBusContext {

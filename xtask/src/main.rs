@@ -19,6 +19,20 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn target_dir(root: &Path) -> PathBuf {
+    match env::var_os("CARGO_TARGET_DIR") {
+        Some(val) if !val.is_empty() => {
+            let p = PathBuf::from(val);
+            if p.is_absolute() {
+                p
+            } else {
+                root.join(p)
+            }
+        }
+        _ => root.join("target"),
+    }
+}
+
 fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
     let status = cmd
         .status()
@@ -44,8 +58,7 @@ fn build_firmware(root: &Path) -> Result<PathBuf, String> {
             ]),
         "cargo build (firmware)",
     )?;
-    Ok(root
-        .join("target")
+    Ok(target_dir(root)
         .join(TARGET_TRIPLE)
         .join("release")
         .join("yiearfirmware"))
@@ -55,8 +68,8 @@ fn build_launcher(root: &Path) -> Result<PathBuf, String> {
     run_checked(
         Command::new("make")
             .current_dir(root.join("launcher"))
-            .arg("all"),
-        "make (launcher)",
+            .arg("bin"),
+        "make bin (launcher)",
     )?;
     Ok(root.join("launcher/build/yiearfirmware_launcher.bin"))
 }
@@ -166,8 +179,11 @@ fn cmd_build_upd() -> Result<(), String> {
     let _info_ntsc = validate_upd(&upd, true)
         .map_err(|e| format!("UPD validation failed (NTSC): {e:?}"))?;
 
-    let fw_bin_path = root.join("target").join("yiearfirmware_fw.bin");
-    let upd_path = root.join("target").join(UPD_OUTPUT_NAME);
+    let out_dir = target_dir(&root);
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", out_dir.display()))?;
+    let fw_bin_path = out_dir.join("yiearfirmware_fw.bin");
+    let upd_path = out_dir.join(UPD_OUTPUT_NAME);
     fs::write(&fw_bin_path, &fw.padded_48k)
         .map_err(|e| format!("Failed writing {}: {e}", fw_bin_path.display()))?;
     fs::write(&upd_path, &upd)
@@ -198,10 +214,10 @@ fn cmd_build_prg() -> Result<(), String> {
         ));
     }
 
-    let target_dir = root.join("target");
-    fs::create_dir_all(&target_dir)
-        .map_err(|e| format!("Failed creating {}: {e}", target_dir.display()))?;
-    let prg_out = target_dir.join(PRG_OUTPUT_NAME);
+    let out_dir = target_dir(&root);
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", out_dir.display()))?;
+    let prg_out = out_dir.join(PRG_OUTPUT_NAME);
     fs::write(&prg_out, &prg_bytes)
         .map_err(|e| format!("Failed writing {}: {e}", prg_out.display()))?;
 
@@ -215,8 +231,7 @@ fn cmd_build_prg() -> Result<(), String> {
 
 fn cmd_size() -> Result<(), String> {
     let root = workspace_root();
-    let elf_path = root
-        .join("target")
+    let elf_path = target_dir(&root)
         .join(TARGET_TRIPLE)
         .join("release")
         .join("yiearfirmware");

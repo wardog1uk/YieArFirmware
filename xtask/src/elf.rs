@@ -67,7 +67,10 @@ pub fn parse_and_extract(elf: &[u8]) -> Result<ExtractedFirmware, String> {
     let mut used_bytes = 0usize;
 
     for i in 0..phnum {
-        let base = phoff + i * phentsize;
+        let base = i
+            .checked_mul(phentsize)
+            .and_then(|o| phoff.checked_add(o))
+            .ok_or("Program header offset overflow")?;
         let p_type = read_u32(elf, base)?;
         if p_type != PT_LOAD {
             continue;
@@ -88,8 +91,11 @@ pub fn parse_and_extract(elf: &[u8]) -> Result<ExtractedFirmware, String> {
             ));
         }
 
+        let end_offset = p_offset
+            .checked_add(p_filesz)
+            .ok_or("PT_LOAD file offset overflow")?;
         let src = elf
-            .get(p_offset..p_offset + p_filesz)
+            .get(p_offset..end_offset)
             .ok_or("PT_LOAD segment exceeds ELF file length")?;
         image[p_paddr..end_paddr].copy_from_slice(src);
         if end_paddr > used_bytes {
@@ -99,15 +105,22 @@ pub fn parse_and_extract(elf: &[u8]) -> Result<ExtractedFirmware, String> {
 
     let mut sections = Vec::new();
     if shoff != 0 && shnum > 0 && shstrndx < shnum {
-        let strtab_hdr = shoff + shstrndx * shentsize;
+        let strtab_hdr = shstrndx
+            .checked_mul(shentsize)
+            .and_then(|o| shoff.checked_add(o))
+            .ok_or("Section string table header offset overflow")?;
         let strtab_off = read_u32(elf, strtab_hdr + 16)? as usize;
         let strtab_size = read_u32(elf, strtab_hdr + 20)? as usize;
-        let strtab = elf
-            .get(strtab_off..strtab_off + strtab_size)
+        let strtab = strtab_off
+            .checked_add(strtab_size)
+            .and_then(|end| elf.get(strtab_off..end))
             .unwrap_or(&[]);
 
         for i in 0..shnum {
-            let base = shoff + i * shentsize;
+            let base = i
+                .checked_mul(shentsize)
+                .and_then(|o| shoff.checked_add(o))
+                .ok_or("Section header offset overflow")?;
             let sh_name = read_u32(elf, base)? as usize;
             let sh_type = read_u32(elf, base + 4)?;
             let sh_addr = read_u32(elf, base + 12)?;
@@ -190,5 +203,26 @@ mod tests {
 
         let err = parse_and_extract(&elf).unwrap_err();
         assert!(err.contains("48 KB"));
+    }
+
+    #[test]
+    fn rejects_truncated_or_overflowing_pt_load_file_range() {
+        let mut elf = vec![0u8; 256];
+        elf[0..4].copy_from_slice(&ELF_MAGIC);
+        elf[4] = ELFCLASS32;
+        elf[5] = ELFDATA2LSB;
+        elf[18..20].copy_from_slice(&EM_ARM.to_le_bytes());
+        elf[28..32].copy_from_slice(&52u32.to_le_bytes());
+        elf[42..44].copy_from_slice(&32u16.to_le_bytes());
+        elf[44..46].copy_from_slice(&1u16.to_le_bytes());
+
+        // PT_LOAD with file offset near u32::MAX
+        elf[52..56].copy_from_slice(&PT_LOAD.to_le_bytes());
+        elf[56..60].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        elf[64..68].copy_from_slice(&0u32.to_le_bytes());
+        elf[68..72].copy_from_slice(&32u32.to_le_bytes());
+
+        let err = parse_and_extract(&elf).unwrap_err();
+        assert!(err.contains("exceeds") || err.contains("overflow"));
     }
 }

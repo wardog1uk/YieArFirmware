@@ -4,26 +4,48 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
+/// Performs a volatile 32-bit MMIO read from `addr`.
+///
+/// # Safety
+/// `addr` must be a valid, 4-byte aligned MMIO or memory address accessible in the current state.
 #[inline(always)]
 pub unsafe fn read_reg(addr: u32) -> u32 {
     read_volatile(addr as *const u32)
 }
 
+/// Performs a volatile 32-bit MMIO write to `addr`.
+///
+/// # Safety
+/// `addr` must be a valid, 4-byte aligned writable MMIO or memory address, and `val` must not
+/// violate hardware or memory invariants.
 #[inline(always)]
 pub unsafe fn write_reg(addr: u32, val: u32) {
     write_volatile(addr as *mut u32, val);
 }
 
+/// Performs a volatile 16-bit MMIO write to `addr`.
+///
+/// # Safety
+/// `addr` must be a valid, 2-byte aligned writable MMIO or memory address.
 #[inline(always)]
 pub unsafe fn write_reg16(addr: u32, val: u16) {
     write_volatile(addr as *mut u16, val);
 }
 
+/// Performs a volatile 8-bit MMIO write to `addr`.
+///
+/// # Safety
+/// `addr` must be a valid writable MMIO or memory address.
 #[inline(always)]
 pub unsafe fn write_reg8(addr: u32, val: u8) {
     write_volatile(addr as *mut u8, val);
 }
 
+/// Performs a non-atomic read-modify-write on a 32-bit MMIO register at `addr`.
+///
+/// # Safety
+/// `addr` must be a valid, 4-byte aligned read/write MMIO register and must not be concurrently
+/// modified by an unmasked interrupt handler.
 #[inline(always)]
 pub unsafe fn modify_reg(addr: u32, clear_mask: u32, set_mask: u32) {
     let cur = read_reg(addr);
@@ -54,12 +76,21 @@ pub fn nop() {
     }
 }
 
+/// Masks configurable-priority interrupts (`PRIMASK = 1`).
+///
+/// # Safety
+/// Caller must ensure masking IRQs does not violate timing-critical hardware contracts
+/// (e.g., active C64 bus servicing) and re-enables them when appropriate.
 #[inline(always)]
 pub unsafe fn disable_irq() {
     #[cfg(target_arch = "arm")]
     core::arch::asm!("cpsid i", options(nomem, nostack, preserves_flags));
 }
 
+/// Unmasks configurable-priority interrupts (`PRIMASK = 0`).
+///
+/// # Safety
+/// All enabled interrupt handlers and shared state they touch must be fully initialized.
 #[inline(always)]
 pub unsafe fn enable_irq() {
     #[cfg(target_arch = "arm")]
@@ -106,12 +137,18 @@ pub mod irq {
     pub const TIM1_CC_VEC_INDEX: usize = 16 + TIM1_CC_IRQN as usize;
 
     /// Sets NVIC priority (`0..=15`, shifted into upper 4 bits per STM32F4 implementation).
+    ///
+    /// # Safety
+    /// `irqn` must be a valid STM32F405 external IRQ number (`0..=81`).
     #[inline]
     pub unsafe fn set_priority(irqn: u8, priority_0_to_15: u8) {
         super::write_reg8(super::scs::NVIC_IPR_BASE + irqn as u32, priority_0_to_15 << 4);
     }
 
     /// Enables an NVIC external interrupt (`0..=31`).
+    ///
+    /// # Safety
+    /// `irqn` must be in `0..=31` and its vector table handler must be installed and ready.
     #[inline]
     pub unsafe fn enable(irqn: u8) {
         super::write_reg(super::scs::NVIC_ISER0, 1u32 << irqn);
@@ -133,7 +170,7 @@ pub fn system_reset() -> ! {
 /// STM32F405 RCC registers (`0x4002_3800`).
 pub mod rcc {
     pub const BASE: u32 = 0x4002_3800;
-    pub const CR: u32 = BASE + 0x00;
+    pub const CR: u32 = BASE;
     pub const PLLCFGR: u32 = BASE + 0x04;
     pub const CFGR: u32 = BASE + 0x08;
     pub const AHB1ENR: u32 = BASE + 0x30;
@@ -168,14 +205,14 @@ pub mod rcc {
 /// STM32F405 PWR registers (`0x4000_7000`).
 pub mod pwr {
     pub const BASE: u32 = 0x4000_7000;
-    pub const CR: u32 = BASE + 0x00;
+    pub const CR: u32 = BASE;
     pub const CR_VOS_SCALE1: u32 = 1 << 14;
 }
 
 /// STM32F405 Flash interface registers (`0x4002_3C00`).
 pub mod flash {
     pub const BASE: u32 = 0x4002_3C00;
-    pub const ACR: u32 = BASE + 0x00;
+    pub const ACR: u32 = BASE;
     pub const ACR_LATENCY_5WS: u32 = 5;
     pub const ACR_PRFTEN: u32 = 1 << 8;
     pub const ACR_ICEN: u32 = 1 << 9;
@@ -185,7 +222,7 @@ pub mod flash {
 /// STM32F405 SYSCFG registers (`0x4001_3800`).
 pub mod syscfg {
     pub const BASE: u32 = 0x4001_3800;
-    pub const MEMRMP: u32 = BASE + 0x00;
+    pub const MEMRMP: u32 = BASE;
     pub const EXTICR2: u32 = BASE + 0x0C;
     pub const MEMRMP_SRAM1: u32 = 0x03;
 }
@@ -193,7 +230,7 @@ pub mod syscfg {
 /// STM32F405 EXTI registers (`0x4001_3C00`).
 pub mod exti {
     pub const BASE: u32 = 0x4001_3C00;
-    pub const IMR: u32 = BASE + 0x00;
+    pub const IMR: u32 = BASE;
     pub const RTSR: u32 = BASE + 0x08;
     pub const FTSR: u32 = BASE + 0x0C;
     pub const PR: u32 = BASE + 0x14;
@@ -204,7 +241,7 @@ pub mod exti {
 /// STM32F405 TIM1 advanced timer registers (`0x4001_0000`, 168 MHz clock).
 pub mod tim1 {
     pub const BASE: u32 = 0x4001_0000;
-    pub const CR1: u32 = BASE + 0x00;
+    pub const CR1: u32 = BASE;
     pub const SMCR: u32 = BASE + 0x08;
     pub const DIER: u32 = BASE + 0x0C;
     pub const SR: u32 = BASE + 0x10;
