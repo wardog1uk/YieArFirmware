@@ -8,12 +8,13 @@ use kff_core::bus::{
     classify_video_standard, compute_bus_timing, ctrl, is_valid_phi2_period, CartControlUpdate,
     CartMode, VideoStandard, WRITE_SAMPLE_LEAD,
 };
+use kff_core::memory_map::SRAM1_BASE;
 
 use crate::clock::delay_us;
 use crate::gpio;
 use crate::regs::{
-    disable_irq, dsb, enable_irq, exti, gpio as g, irq, modify_reg, rcc, read_reg, scs, syscfg,
-    tim1, write_reg, write_reg16, write_reg8,
+    disable_irq, dsb, enable_irq, exti, gpio as g, irq, isb, modify_reg, rcc, read_reg, scs,
+    syscfg, tim1, write_reg, write_reg16, write_reg8,
 };
 
 const PC13_LED_ON: u32 = 1 << (13 + 16);
@@ -93,12 +94,14 @@ pub fn take_menu_button_irq() -> bool {
     }
 }
 
-/// Hot-swaps the `TIM1_CC_IRQHandler` entry (index 43) directly in remapped SRAM1 (`0x0000_0000`).
+/// Hot-swaps the `TIM1_CC_IRQHandler` entry (index 43) in SRAM1 (`0x2000_0000`, aliased at
+/// `0x0000_0000` via `SYSCFG->MEMRMP = 3`), avoiding null-pointer arithmetic UB.
 pub fn install_bus_handler(handler: unsafe extern "C" fn()) {
+    let slot_addr = SRAM1_BASE + (irq::TIM1_CC_VEC_INDEX as u32) * 4;
     unsafe {
-        let vec_table = 0x0000_0000 as *mut u32;
-        core::ptr::write_volatile(vec_table.add(irq::TIM1_CC_VEC_INDEX), handler as usize as u32);
+        write_reg(slot_addr, handler as usize as u32);
         dsb();
+        isb();
     }
 }
 
