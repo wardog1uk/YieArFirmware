@@ -89,9 +89,9 @@ zero_bss:
         sta ptr1
         lda #>__BSS_RUN__
         sta ptr1 + 1
-        ldx #>__BSS_SIZE__
         ldy #$00
         lda #$00
+        ldx #>__BSS_SIZE__
         beq @zb_rem
 @zb_page:
         sta (ptr1), y
@@ -120,8 +120,8 @@ copy_data:
         sta ptr2
         lda #>__DATA_RUN__
         sta ptr2 + 1
-        ldx #>__DATA_SIZE__
         ldy #$00
+        ldx #>__DATA_SIZE__
         beq @cd_rem
 @cd_page:
         lda (ptr1), y
