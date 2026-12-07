@@ -69,9 +69,10 @@ static void draw_header(uint8_t id_val, uint8_t ram_ok)
     c64_chrout(CH_CLEAR);
 
     c64_chrout(CH_CYAN);
+    /* 40-column lines auto-wrap on C64 BSOUT; omit trailing \n to avoid extra blank rows. */
+    print_str("========================================");
+    print_str("    YieArFirmware v0.1 (Milestone 1)\n");
     print_str("========================================\n");
-    print_str("    YieArFirmware v0.1 (Milestone 1)    \n");
-    print_str("========================================\n\n");
 
     c64_chrout(CH_WHITE);
     print_str("KFF ID ($DE09) : ");
