@@ -124,8 +124,9 @@ pub fn set_cart_control(update: CartControlUpdate) {
 /// Drives C64 data bus (`PC0..PC7`) as outputs with `byte`, leaving `PC8..PC15` untouched.
 #[inline(always)]
 pub unsafe fn data_bus_write(byte: u8) {
-    write_reg16(g::GPIOC_BASE + g::MODER, 0x5555);
+    // Load ODR before enabling output drivers so stale bus data is never driven onto D0..D7.
     write_reg8(g::GPIOC_BASE + g::ODR, byte);
+    write_reg16(g::GPIOC_BASE + g::MODER, 0x5555);
     compiler_fence(Ordering::SeqCst);
 }
 

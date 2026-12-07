@@ -26,8 +26,9 @@ pub fn init_safe_pins() {
         write_reg(gpio::GPIOB_BASE + gpio::OSPEEDR, 0);
         write_reg(gpio::GPIOB_BASE + gpio::PUPDR, 0);
 
-        // Data bus PC0..PC7: input.
+        // Data bus PC0..PC7: input; Fast (50 MHz, 0b10) slew rate on PC0..PC7, /GAME (PC14), /EXROM (PC15).
         modify_reg(gpio::GPIOC_BASE + gpio::MODER, 0x0000_FFFF, 0);
+        modify_reg(gpio::GPIOC_BASE + gpio::OSPEEDR, 0xF000_FFFF, 0xA000_AAAA);
 
         // Control inputs PA0..PA3, PA6..PA7 as inputs; PA4..PA5 buttons as input with pull-down.
         modify_reg(
