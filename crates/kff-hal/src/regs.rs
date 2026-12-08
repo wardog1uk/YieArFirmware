@@ -165,13 +165,15 @@ pub mod irq {
         super::write_reg8(super::scs::NVIC_IPR_BASE + irqn as u32, priority_0_to_15 << 4);
     }
 
-    /// Enables an NVIC external interrupt (`0..=31`).
+    /// Enables an NVIC external interrupt (`0..=81`).
     ///
     /// # Safety
-    /// `irqn` must be in `0..=31` and its vector table handler must be installed and ready.
+    /// `irqn` must be a valid STM32F405 external IRQ number (`0..=81`) and its vector table
+    /// handler must be installed and ready.
     #[inline]
     pub unsafe fn enable(irqn: u8) {
-        super::write_reg(super::scs::NVIC_ISER0, 1u32 << irqn);
+        let reg = super::scs::NVIC_ISER0 + 4 * ((irqn / 32) as u32);
+        super::write_reg(reg, 1u32 << (irqn % 32));
     }
 
     /// Clears a pending NVIC external interrupt (`0..=81`).
