@@ -13,8 +13,8 @@ use kff_core::memory_map::SRAM1_BASE;
 use crate::clock::delay_us;
 use crate::gpio;
 use crate::regs::{
-    disable_irq, dsb, enable_irq, exti, gpio as g, irq, isb, modify_reg, rcc, read_reg, scs,
-    syscfg, tim1, write_reg, write_reg16, write_reg8,
+    disable_irq, dsb, enable_irq, exti, gpio as g, irq, isb, modify_reg, rcc, read_primask,
+    read_reg, scs, syscfg, tim1, write_reg, write_reg16, write_reg8,
 };
 
 const PC13_LED_ON: u32 = 1 << (13 + 16);
@@ -73,10 +73,30 @@ pub fn init_interface() {
     }
 }
 
-/// Enables the `EXTI4` physical Menu button interrupt (`PA4` rising edge).
+/// Returns `true` while the physical Menu button (`PA4`, active high) is pressed.
+#[inline]
+pub fn menu_button_pressed() -> bool {
+    unsafe { (read_reg(g::GPIOA_BASE + g::IDR) & ctrl::MENU_BTN) != 0 }
+}
+
+/// Waits for the physical Menu button (`PA4`) to be stably released (debounced), then clears
+/// pending flags and enables the `EXTI4` rising-edge interrupt.
 pub fn enable_menu_button_irq() {
+    // Require PA4 continuously low for 20 ms so a held button or mechanical release bounce
+    // across a reset cannot immediately re-trigger EXTI4 mid-boot.
+    let mut low_ms = 0u32;
+    while low_ms < 20 {
+        if menu_button_pressed() {
+            low_ms = 0;
+        } else {
+            low_ms += 1;
+        }
+        delay_us(1000);
+    }
     unsafe {
         write_reg(exti::PR, exti::LINE4);
+        irq::clear_pending(irq::EXTI4_IRQN);
+        dsb();
         modify_reg(exti::IMR, 0, exti::LINE4);
     }
 }
@@ -196,14 +216,24 @@ pub fn wait_valid_clock() -> VideoStandard {
     video_standard()
 }
 
-/// Disables the `TIM1` C64 bus interrupt and ensures the data bus is released.
+/// Atomically disables the `TIM1` C64 bus interrupt, clears any pending NVIC request, and
+/// releases the data bus to high-Z input so a priority-0 `TIM1_CC` cannot preempt teardown.
 #[inline]
 pub fn disable_bus() {
     unsafe {
+        let primask = read_primask();
+        disable_irq();
         write_reg(tim1::DIER, 0);
         write_reg(tim1::SR, 0);
         let _ = read_reg(tim1::SR);
+        dsb();
+        irq::clear_pending(irq::TIM1_CC_IRQN);
+        dsb();
+        isb();
         data_bus_input();
+        if (primask & 1) == 0 {
+            enable_irq();
+        }
     }
 }
 
@@ -224,6 +254,7 @@ pub fn enable_bus_and_release_reset(phi2_offset: i8) -> VideoStandard {
         write_reg(tim1::SR, 0);
         while (read_reg(tim1::SR) & tim1::SR_CC3IF) == 0 {}
         write_reg(tim1::SR, 0);
+        irq::clear_pending(irq::TIM1_CC_IRQN);
         write_reg(tim1::DIER, tim1::DIER_CC3IE);
 
         // Release C64 /RESET synchronously with bus handler start

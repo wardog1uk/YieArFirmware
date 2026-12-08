@@ -76,6 +76,25 @@ pub fn nop() {
     }
 }
 
+/// Reads the Cortex-M `PRIMASK` register (`bit 0 == 1` when interrupts are masked).
+#[inline(always)]
+pub fn read_primask() -> u32 {
+    #[cfg(target_arch = "arm")]
+    unsafe {
+        let val: u32;
+        core::arch::asm!(
+            "mrs {0}, primask",
+            out(reg) val,
+            options(nomem, nostack, preserves_flags)
+        );
+        val
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        0
+    }
+}
+
 /// Masks configurable-priority interrupts (`PRIMASK = 1`).
 ///
 /// # Safety
@@ -107,6 +126,7 @@ pub mod scs {
     pub const SYSTICK_CTRL_COUNTFLAG: u32 = 1 << 16;
 
     pub const NVIC_ISER0: u32 = 0xE000_E100;
+    pub const NVIC_ICPR0: u32 = 0xE000_E280;
     pub const NVIC_IPR_BASE: u32 = 0xE000_E400;
 
     pub const SCB_VTOR: u32 = 0xE000_ED08;
@@ -152,6 +172,16 @@ pub mod irq {
     #[inline]
     pub unsafe fn enable(irqn: u8) {
         super::write_reg(super::scs::NVIC_ISER0, 1u32 << irqn);
+    }
+
+    /// Clears a pending NVIC external interrupt (`0..=81`).
+    ///
+    /// # Safety
+    /// `irqn` must be a valid STM32F405 external IRQ number (`0..=81`).
+    #[inline]
+    pub unsafe fn clear_pending(irqn: u8) {
+        let reg = super::scs::NVIC_ICPR0 + 4 * ((irqn / 32) as u32);
+        super::write_reg(reg, 1u32 << (irqn % 32));
     }
 }
 
