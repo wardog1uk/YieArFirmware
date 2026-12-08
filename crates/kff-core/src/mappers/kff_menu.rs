@@ -1,16 +1,17 @@
 //! Pure, host-testable KungFuFlash/YieArFirmware Launcher & Mailbox cartridge mapper.
 //!
-//! Uses `AtomicU8` interior mutability for the 256-byte mailbox RAM and raw-pointer
-//! volatile byte accesses for the 64 KB `dat_buffer`, so thread-mode firmware code and
-//! the priority-0 `TIM1_CC` bus ISR can share `&KffMenuState` without overlapping `&mut`
-//! references (avoiding Rust aliasing UB while compiling to single `ldrb`/`strb` ops).
+//! Uses `AtomicU8` / `AtomicU16` interior mutability for the mailbox RAM and FIFO pointers,
+//! and raw-pointer volatile byte accesses for the 64 KB `dat_buffer`, so thread-mode firmware
+//! code and the priority-0 `TIM1_CC` bus ISR can share `&KffMenuState` without overlapping
+//! `&mut` references or torn 16-bit pointer updates.
 //!
 //! Serves:
 //! - `/ROML` or `/ROMH` low: 16 KB Launcher ROM (`launcher_rom[addr & 0x3FFF]`)
 //! - `/IO1` (`$DE00..$DEFF`): `$DE00` auto-incrementing FIFO into `dat_buffer`,
-//!   `$DE02` cartridge mode switch, and 256-byte mailbox RAM (`kff_ram`).
+//!   `$DE02` cartridge mode switch, `$DE04..$DE07` atomic 16-bit FIFO pointers,
+//!   read-only `$DE09` cartridge ID, and mailbox RAM (`kff_ram`).
 
-use core::sync::atomic::{compiler_fence, AtomicU8, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicU16, AtomicU8, Ordering};
 
 use crate::bus::{ctrl, CartControlUpdate, CartMode};
 use crate::memory_map::LAUNCHER_SIZE;
@@ -19,6 +20,8 @@ use crate::protocol::{cmd, reg, KFF_ID_VALUE};
 /// Interrupt-safe stateful mailbox backing the C64 launcher over `$DE00..$DEFF`.
 pub struct KffMenuState {
     kff_ram: [AtomicU8; 256],
+    read_ptr: AtomicU16,
+    write_ptr: AtomicU16,
 }
 
 impl Default for KffMenuState {
@@ -33,6 +36,8 @@ impl KffMenuState {
         const ZERO: AtomicU8 = AtomicU8::new(0);
         Self {
             kff_ram: [ZERO; 256],
+            read_ptr: AtomicU16::new(0),
+            write_ptr: AtomicU16::new(0),
         }
     }
 
@@ -47,32 +52,22 @@ impl KffMenuState {
 
     #[inline(always)]
     pub fn read_ptr(&self) -> u16 {
-        u16::from_le_bytes([
-            self.kff_ram[reg::READ_PTR_LO as usize].load(Ordering::Relaxed),
-            self.kff_ram[reg::READ_PTR_HI as usize].load(Ordering::Relaxed),
-        ])
+        self.read_ptr.load(Ordering::Relaxed)
     }
 
     #[inline(always)]
     pub fn set_read_ptr(&self, val: u16) {
-        let [lo, hi] = val.to_le_bytes();
-        self.kff_ram[reg::READ_PTR_LO as usize].store(lo, Ordering::Relaxed);
-        self.kff_ram[reg::READ_PTR_HI as usize].store(hi, Ordering::Relaxed);
+        self.read_ptr.store(val, Ordering::Relaxed);
     }
 
     #[inline(always)]
     pub fn write_ptr(&self) -> u16 {
-        u16::from_le_bytes([
-            self.kff_ram[reg::WRITE_PTR_LO as usize].load(Ordering::Relaxed),
-            self.kff_ram[reg::WRITE_PTR_HI as usize].load(Ordering::Relaxed),
-        ])
+        self.write_ptr.load(Ordering::Relaxed)
     }
 
     #[inline(always)]
     pub fn set_write_ptr(&self, val: u16) {
-        let [lo, hi] = val.to_le_bytes();
-        self.kff_ram[reg::WRITE_PTR_LO as usize].store(lo, Ordering::Relaxed);
-        self.kff_ram[reg::WRITE_PTR_HI as usize].store(hi, Ordering::Relaxed);
+        self.write_ptr.store(val, Ordering::Relaxed);
     }
 
     /// STM32 side: resets FIFO pointers and posts a new command byte to `$DE01`.
@@ -143,12 +138,19 @@ impl KffMenuState {
 
         if (control & ctrl::IO1) == 0 {
             let reg_off = (addr & 0xFF) as u8;
-            if reg_off == reg::DATA {
-                let ptr = self.read_ptr();
-                self.set_read_ptr(ptr.wrapping_add(1));
-                return Some(core::ptr::read_volatile(dat_buf.add(ptr as usize)));
-            }
-            return Some(self.kff_ram[reg_off as usize].load(Ordering::Relaxed));
+            let byte = match reg_off {
+                reg::DATA => {
+                    let ptr = self.read_ptr();
+                    self.set_read_ptr(ptr.wrapping_add(1));
+                    core::ptr::read_volatile(dat_buf.add(ptr as usize))
+                }
+                reg::READ_PTR_LO => self.read_ptr() as u8,
+                reg::READ_PTR_HI => (self.read_ptr() >> 8) as u8,
+                reg::WRITE_PTR_LO => self.write_ptr() as u8,
+                reg::WRITE_PTR_HI => (self.write_ptr() >> 8) as u8,
+                _ => self.kff_ram[reg_off as usize].load(Ordering::Relaxed),
+            };
+            return Some(byte);
         }
 
         None
@@ -187,6 +189,23 @@ impl KffMenuState {
                         });
                     }
                 }
+                reg::READ_PTR_LO => {
+                    let cur = self.read_ptr();
+                    self.set_read_ptr((cur & 0xFF00) | (data as u16));
+                }
+                reg::READ_PTR_HI => {
+                    let cur = self.read_ptr();
+                    self.set_read_ptr((cur & 0x00FF) | ((data as u16) << 8));
+                }
+                reg::WRITE_PTR_LO => {
+                    let cur = self.write_ptr();
+                    self.set_write_ptr((cur & 0xFF00) | (data as u16));
+                }
+                reg::WRITE_PTR_HI => {
+                    let cur = self.write_ptr();
+                    self.set_write_ptr((cur & 0x00FF) | ((data as u16) << 8));
+                }
+                reg::ID => {}
                 _ => {
                     if reg_off == reg::COMMAND {
                         // Publish prior `$DE00` FIFO writes before updating `$DE01`.
@@ -287,5 +306,39 @@ mod tests {
         let mut rx = [0u8; 2];
         unsafe { menu.stm_read_fifo(dat_ptr, &mut rx) };
         assert_eq!(rx, [0xDE, 0xAD]);
+    }
+
+    #[test]
+    fn protects_id_register_and_exposes_atomic_fifo_pointers() {
+        let (rom, dat) = make_buffers();
+        let dat_ptr = dat.get() as *mut u8;
+        let menu = KffMenuState::new();
+        menu.init();
+
+        let io1_read = ctrl::WRITE | ctrl::ROML | ctrl::ROMH | ctrl::IO2;
+        let io1_write = ctrl::ROML | ctrl::ROMH | ctrl::IO2;
+
+        // Stray C64 write to $DE09 must not corrupt KFF_ID_VALUE
+        unsafe {
+            menu.on_write(io1_write, 0xDE09, 0xFF, dat_ptr);
+        }
+        assert_eq!(
+            unsafe { menu.on_read(io1_read, 0xDE09, &rom, dat_ptr) },
+            Some(KFF_ID_VALUE)
+        );
+
+        // C64 writes read/write pointers via $DE04..$DE07 and reads them back consistently
+        unsafe {
+            menu.on_write(io1_write, 0xDE04, 0x34, dat_ptr);
+            menu.on_write(io1_write, 0xDE05, 0x12, dat_ptr);
+            menu.on_write(io1_write, 0xDE06, 0x78, dat_ptr);
+            menu.on_write(io1_write, 0xDE07, 0x56, dat_ptr);
+        }
+        assert_eq!(menu.read_ptr(), 0x1234);
+        assert_eq!(menu.write_ptr(), 0x5678);
+        assert_eq!(unsafe { menu.on_read(io1_read, 0xDE04, &rom, dat_ptr) }, Some(0x34));
+        assert_eq!(unsafe { menu.on_read(io1_read, 0xDE05, &rom, dat_ptr) }, Some(0x12));
+        assert_eq!(unsafe { menu.on_read(io1_read, 0xDE06, &rom, dat_ptr) }, Some(0x78));
+        assert_eq!(unsafe { menu.on_read(io1_read, 0xDE07, &rom, dat_ptr) }, Some(0x56));
     }
 }

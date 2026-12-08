@@ -106,6 +106,8 @@ pub extern "C" fn kff_main() -> ! {
     let dat = memory::dat_buffer_ptr();
 
     menu.init();
+    // Stage CMD_SYNC before releasing C64 /RESET so `$DE01` is ready on the first bus cycle.
+    menu.set_command(cmd::SYNC);
     c64_bus::set_cart_control(CartControlUpdate {
         mode: CartMode::Ultimax,
         led_on: true,
@@ -119,7 +121,6 @@ pub extern "C" fn kff_main() -> ! {
     let is_ntsc = std == VideoStandard::Ntsc;
 
     // 1. Wait for launcher to boot into 16K mode and acknowledge CMD_SYNC
-    menu.set_command(cmd::SYNC);
     let _ = wait_for_reply(menu, cmd::SYNC);
 
     // 2. Serve interactive status & ping-echo verification loop
