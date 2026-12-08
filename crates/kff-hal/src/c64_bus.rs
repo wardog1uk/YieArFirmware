@@ -31,8 +31,9 @@ const PA15_RESET_RELEASE: u32 = 1 << (15 + 16);
 /// Call after `clock::configure_system_clocks()` and `gpio::init_safe_pins()`.
 pub fn init_interface() {
     unsafe {
-        // --- TIM1 on PA8 (AF1 = TIM1_CH1) ---
+        // --- TIM1 on PA8 (AF1 = TIM1_CH1); read-back per STM32F405 Errata 2.1.13 ---
         modify_reg(rcc::APB2ENR, 0, rcc::APB2ENR_TIM1EN);
+        let _ = read_reg(rcc::APB2ENR);
         dsb();
 
         // PA8 alternate function 1 (TIM1_CH1)

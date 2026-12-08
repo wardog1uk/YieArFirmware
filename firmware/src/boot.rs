@@ -55,11 +55,12 @@ pub unsafe extern "C" fn Reset_Handler() -> ! {
         "cmp r3, r1",
         "bcc 1b",
 
-        // 3. Enable SYSCFG peripheral clock (RCC->APB2ENR |= bit 14) before remapping
+        // 3. Enable SYSCFG peripheral clock (RCC->APB2ENR |= bit 14) with read-back per Errata 2.1.13
         "ldr r0, =0x40023844",
         "ldr r1, [r0]",
         "orr r1, r1, #0x4000",
         "str r1, [r0]",
+        "ldr r1, [r0]",
         "dsb sy",
 
         // Remap SRAM1 to 0x0000_0000 (SYSCFG->MEMRMP = 0x03) for zero-wait-state execution

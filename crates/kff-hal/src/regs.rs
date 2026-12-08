@@ -218,7 +218,10 @@ pub mod rcc {
     pub const CFGR_SW_PLL: u32 = 0x2;
     pub const CFGR_SWS_MASK: u32 = 0x3 << 2;
     pub const CFGR_SWS_PLL: u32 = 0x2 << 2;
+    pub const CFGR_HPRE_MASK: u32 = 0xF << 4;
+    pub const CFGR_PPRE1_MASK: u32 = 0x7 << 10;
     pub const CFGR_PPRE1_DIV4: u32 = 0x5 << 10;
+    pub const CFGR_PPRE2_MASK: u32 = 0x7 << 13;
     pub const CFGR_PPRE2_DIV2: u32 = 0x4 << 13;
 
     pub const AHB1ENR_GPIOAEN: u32 = 1 << 0;
@@ -243,6 +246,7 @@ pub mod pwr {
 pub mod flash {
     pub const BASE: u32 = 0x4002_3C00;
     pub const ACR: u32 = BASE;
+    pub const ACR_LATENCY_MASK: u32 = 0x7;
     pub const ACR_LATENCY_5WS: u32 = 5;
     pub const ACR_PRFTEN: u32 = 1 << 8;
     pub const ACR_ICEN: u32 = 1 << 9;

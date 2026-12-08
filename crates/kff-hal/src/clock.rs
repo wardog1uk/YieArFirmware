@@ -33,13 +33,18 @@ pub fn configure_system_clocks() {
         modify_reg(rcc::CR, 0, rcc::CR_HSEON);
         while (read_reg(rcc::CR) & rcc::CR_HSERDY) == 0 {}
 
-        // Enable PWR clock and select Voltage Scale 1 for 168 MHz operation.
+        // Enable PWR clock (read-back per STM32F405 Errata 2.1.13) and select Voltage Scale 1.
         modify_reg(rcc::APB1ENR, 0, rcc::APB1ENR_PWREN);
+        let _ = read_reg(rcc::APB1ENR);
         dsb();
         modify_reg(pwr::CR, 0, pwr::CR_VOS_SCALE1);
 
         // Configure AHB=/1 (168 MHz), APB1=/4 (42 MHz), APB2=/2 (84 MHz).
-        modify_reg(rcc::CFGR, 0, rcc::CFGR_PPRE1_DIV4 | rcc::CFGR_PPRE2_DIV2);
+        modify_reg(
+            rcc::CFGR,
+            rcc::CFGR_HPRE_MASK | rcc::CFGR_PPRE1_MASK | rcc::CFGR_PPRE2_MASK,
+            rcc::CFGR_PPRE1_DIV4 | rcc::CFGR_PPRE2_DIV2,
+        );
 
         // Program PLL: VCO = 8 MHz / 8 * 336 = 336 MHz; SYSCLK = 168 MHz; USB/SDIO = 48 MHz.
         let pllcfgr = PLL_M
@@ -53,11 +58,14 @@ pub fn configure_system_clocks() {
         modify_reg(rcc::CR, 0, rcc::CR_PLLON);
         while (read_reg(rcc::CR) & rcc::CR_PLLRDY) == 0 {}
 
-        // Enable Flash prefetch, instruction cache, data cache, and 5 wait states.
+        // Enable Flash prefetch, instruction cache, data cache, and 5 wait states, then confirm
+        // wait states via read-back before raising SYSCLK to 168 MHz (RM0090 §3.5.1).
         write_reg(
             flash::ACR,
             flash::ACR_PRFTEN | flash::ACR_ICEN | flash::ACR_DCEN | flash::ACR_LATENCY_5WS,
         );
+        while (read_reg(flash::ACR) & flash::ACR_LATENCY_MASK) != flash::ACR_LATENCY_5WS {}
+        dsb();
 
         // Switch SYSCLK to main PLL and wait until active.
         modify_reg(rcc::CFGR, rcc::CFGR_SW_MASK, rcc::CFGR_SW_PLL);
@@ -82,8 +90,9 @@ pub fn configure_system_clocks() {
         write_reg(scs::SYSTICK_VAL, 0);
         write_reg(scs::SYSTICK_CTRL, scs::SYSTICK_CTRL_ENABLE);
 
-        // Enable SYSCFG, GPIOA..D, and hardware CRC clocks.
+        // Enable SYSCFG, GPIOA..D, and hardware CRC clocks (read-back per Errata 2.1.13).
         modify_reg(rcc::APB2ENR, 0, rcc::APB2ENR_SYSCFGEN);
+        let _ = read_reg(rcc::APB2ENR);
         dsb();
         modify_reg(
             rcc::AHB1ENR,
@@ -94,6 +103,7 @@ pub fn configure_system_clocks() {
                 | rcc::AHB1ENR_GPIODEN
                 | rcc::AHB1ENR_CRCEN,
         );
+        let _ = read_reg(rcc::AHB1ENR);
         dsb();
     }
 }
