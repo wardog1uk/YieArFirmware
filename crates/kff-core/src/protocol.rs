@@ -37,7 +37,7 @@ pub mod cmd {
     pub const MENU: u8 = 0x08;
     pub const WAIT_RESET: u8 = 0x0C;
     pub const SYNC: u8 = 0x55;
-    /// Milestone 1 status packet: `[is_ntsc, ccr1_lo, ccr1_hi, phi2_offset, ping_lo, ping_hi, fw_maj, fw_min]`.
+    /// Milestone 1 status packet: `[is_ntsc, ccr1_lo, ccr1_hi, phi2_offset, ping_lo, ping_hi, last_echo, fw_version]`.
     pub const STATUS: u8 = 0x56;
 }
 
