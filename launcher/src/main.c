@@ -159,6 +159,7 @@ void main(void)
     uint8_t id_val;
     uint8_t ram_ok;
     uint8_t cmd;
+    uint8_t prev_reply;
     uint8_t key;
     uint8_t i;
     uint8_t tx_byte = 0x10;
@@ -169,18 +170,17 @@ void main(void)
     ram_ok = (kff_ram_test(0x5A) == 0x5A) && (kff_ram_test(0xA5) == 0xA5);
     draw_header(id_val, ram_ok);
 
-    /* Wait for STM32 CMD_SYNC and reply REPLY_OK */
+    /* Wait for STM32 CMD_SYNC (cold boot) or CMD_STATUS (already running, e.g. PRG test),
+     * then reply REPLY_OK so STM32 stages a fresh StatusPacket at read_ptr = 0. */
     do {
         cmd = kff_wait_cmd(CMD_NONE);
-    } while (cmd != CMD_SYNC);
+    } while (cmd != CMD_SYNC && cmd != CMD_STATUS);
     kff_write_reply(REPLY_OK);
+    prev_reply = REPLY_OK;
 
     /* Interactive status & ping-echo verification loop */
     for (;;) {
-        cmd = kff_wait_cmd(REPLY_OK);
-        while (cmd != CMD_STATUS) {
-            cmd = kff_wait_cmd(cmd);
-        }
+        while (kff_wait_cmd(prev_reply) != CMD_STATUS) {}
 
         for (i = 0; i < 8; ++i) {
             status_buf[i] = kff_read_byte();
@@ -196,12 +196,8 @@ void main(void)
                 has_pinged = 1;
                 kff_write_byte(tx_byte);
                 kff_write_reply(REPLY_PING);
-                /* Wait until STM32 replaces REPLY_PING with next CMD_STATUS */
-                while (kff_wait_cmd(REPLY_PING) != CMD_STATUS) {}
-                for (i = 0; i < 8; ++i) {
-                    status_buf[i] = kff_read_byte();
-                }
-                draw_status(expected_echo, has_pinged);
+                prev_reply = REPLY_PING;
+                break;
             } else if (key == 'r' || key == 'R') {
                 kff_write_reply(REPLY_RESET);
                 for (;;) {}
