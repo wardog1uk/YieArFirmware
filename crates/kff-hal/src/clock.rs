@@ -8,6 +8,12 @@ pub const HSE_HZ: u32 = 8_000_000;
 /// Target system clock (168 MHz = 8 MHz / 8 * 336 / 2).
 pub const SYSCLK_HZ: u32 = 168_000_000;
 
+/// SysTick runs at HCLK/8 = 21 MHz (21 ticks per microsecond).
+const SYSTICK_TICKS_PER_US: u32 = (SYSCLK_HZ / 8) / 1_000_000;
+
+/// Largest microsecond chunk fitting the 24-bit `SYST_RVR` reload register (`0x00FF_FFFF`).
+const MAX_DELAY_US_CHUNK: u32 = 0x00FF_FFFF / SYSTICK_TICKS_PER_US;
+
 const PLL_M: u32 = 8;
 const PLL_N: u32 = 336;
 const PLL_P: u32 = 2; // Encoded as (PLL_P / 2) - 1 = 0
@@ -92,13 +98,29 @@ pub fn configure_system_clocks() {
     }
 }
 
-/// Blocking microsecond delay using SysTick (21 ticks/us, max ~798,915 us per call).
+/// Blocking microsecond delay using SysTick (21 ticks/us).
+///
+/// Returns immediately when `us == 0` and chunks large delays to fit the 24-bit
+/// `SYST_RVR` reload register without silently wrapping.
 #[inline]
-pub fn delay_us(us: u32) {
-    unsafe {
-        write_reg(scs::SYSTICK_LOAD, 21 * us);
-        write_reg(scs::SYSTICK_VAL, 0);
-        while (read_reg(scs::SYSTICK_CTRL) & scs::SYSTICK_CTRL_COUNTFLAG) == 0 {}
+pub fn delay_us(mut us: u32) {
+    while us > 0 {
+        let chunk = if us > MAX_DELAY_US_CHUNK {
+            MAX_DELAY_US_CHUNK
+        } else {
+            us
+        };
+
+        us -= chunk;
+
+        // SysTick counts reload..=0 (reload + 1 ticks), and reload >= 20 so it is never 0.
+        let reload = chunk * SYSTICK_TICKS_PER_US - 1;
+
+        unsafe {
+            write_reg(scs::SYSTICK_LOAD, reload);
+            write_reg(scs::SYSTICK_VAL, 0);
+            while (read_reg(scs::SYSTICK_CTRL) & scs::SYSTICK_CTRL_COUNTFLAG) == 0 {}
+        }
     }
 }
 
