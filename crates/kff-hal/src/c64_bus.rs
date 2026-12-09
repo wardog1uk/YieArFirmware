@@ -271,26 +271,15 @@ pub fn disable_and_reset() {
     set_reset(true);
 }
 
-/// Exact 3-cycle-per-iteration wait loop matching `c64_interface.h:108-118`.
-#[inline(always)]
-fn wait_until_cycle(cnt: u32, until: u32) {
-    let mut rem = cnt.wrapping_sub(until);
-    #[cfg(target_arch = "arm")]
-    unsafe {
-        core::arch::asm!(
-            "1:",
-            "adds {0}, {0}, #3",
-            "ble 1b",
-            inout(reg) rem,
-            options(nomem, nostack)
-        );
-    }
-    let _ = rem;
-}
-
 /// Zero-overhead trait implemented by IRQ-driven C64 cartridge mappers.
 pub trait CpuBusMapper {
     fn on_read(&mut self, control: u32, addr: u16) -> Option<u8>;
+
+    /// Optional post-drive hook executed while the cartridge is holding read data on `D0..D7`
+    /// (between [`data_bus_write`] and `phi2_low`). Use for FIFO pointer updates or other
+    /// read side effects so they add zero latency to data bus drive time.
+    #[inline(always)]
+    fn on_read_complete(&mut self, _control: u32, _addr: u16) {}
 
     /// Fast pre-filter evaluated at `phi2_high` before waiting for write data to settle.
     /// Return `false` for writes this mapper ignores so unrelated C64 RAM writes exit early.
@@ -319,8 +308,9 @@ pub unsafe fn run_cpu_bus_cycle<M: CpuBusMapper>(mapper: &mut M) {
     write_reg(scs::DWT_CYCCNT, cnt);
     compiler_fence(Ordering::SeqCst);
 
-    // Wait for PHI2 high window
-    wait_until_cycle(cnt, phi2_high);
+    // Wait directly on the hardware 168 MHz DWT cycle counter so branch-alignment or
+    // SRAM1 fetch penalties can never cause cumulative overshoot past phi2_high.
+    while read_reg(scs::DWT_CYCCNT) < phi2_high {}
     let addr = read_reg(g::GPIOB_BASE + g::IDR) as u16;
     let control = read_reg(g::GPIOA_BASE + g::IDR);
     compiler_fence(Ordering::SeqCst);
@@ -328,6 +318,7 @@ pub unsafe fn run_cpu_bus_cycle<M: CpuBusMapper>(mapper: &mut M) {
     if (control & ctrl::WRITE) != 0 {
         if let Some(byte) = mapper.on_read(control, addr) {
             data_bus_write(byte);
+            mapper.on_read_complete(control, addr);
             let phi2_low = read_reg(scs::DWT_COMP1);
             while read_reg(scs::DWT_CYCCNT) < phi2_low {}
             data_bus_input();

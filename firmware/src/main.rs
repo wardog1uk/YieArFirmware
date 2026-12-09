@@ -42,12 +42,22 @@ struct LauncherBusContext<'a> {
     menu: &'a KffMenuState,
     dat: *mut u8,
     rom: &'a [u8; kff_core::memory_map::LAUNCHER_SIZE],
+    advance_fifo: bool,
 }
 
 impl c64_bus::CpuBusMapper for LauncherBusContext<'_> {
     #[inline(always)]
     fn on_read(&mut self, control: u32, addr: u16) -> Option<u8> {
-        unsafe { self.menu.on_read(control, addr, self.rom, self.dat) }
+        let (byte, advance) = unsafe { self.menu.on_read_fast(control, addr, self.rom, self.dat)? };
+        self.advance_fifo = advance;
+        Some(byte)
+    }
+
+    #[inline(always)]
+    fn on_read_complete(&mut self, _control: u32, _addr: u16) {
+        if self.advance_fifo {
+            self.menu.advance_read_ptr();
+        }
     }
 
     #[inline(always)]
@@ -74,6 +84,7 @@ pub unsafe extern "C" fn kff_menu_bus_handler() {
         menu: &KFF_MENU,
         dat: memory::dat_buffer_ptr(),
         rom: memory::launcher_rom(),
+        advance_fifo: false,
     };
     c64_bus::run_cpu_bus_cycle(&mut ctx);
 }

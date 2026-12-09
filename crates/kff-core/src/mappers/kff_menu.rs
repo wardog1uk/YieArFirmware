@@ -120,6 +120,53 @@ impl KffMenuState {
         self.set_read_ptr(ptr);
     }
 
+    /// Fast C64 bus read callback returning `(byte, advance_read_fifo)` without modifying
+    /// `read_ptr` yet, allowing the bus ISR to drive `D0..D7` immediately and call
+    /// [`Self::advance_read_ptr`] during the `phi2_low` hold window.
+    ///
+    /// # Safety
+    /// `dat_buf` must point to a valid 65,536-byte buffer (`SRAM1_DAT_SIZE`).
+    #[inline(always)]
+    pub unsafe fn on_read_fast(
+        &self,
+        control: u32,
+        addr: u16,
+        launcher_rom: &[u8; LAUNCHER_SIZE],
+        dat_buf: *const u8,
+    ) -> Option<(u8, bool)> {
+        if (control & (ctrl::ROML | ctrl::ROMH)) != (ctrl::ROML | ctrl::ROMH) {
+            return Some((launcher_rom[(addr & 0x3FFF) as usize], false));
+        }
+
+        if (control & ctrl::IO1) == 0 {
+            let reg_off = (addr & 0xFF) as u8;
+            if reg_off == reg::DATA {
+                let ptr = self.read_ptr();
+                return Some((core::ptr::read_volatile(dat_buf.add(ptr as usize)), true));
+            }
+            let byte = if !(reg::READ_PTR_LO..=reg::WRITE_PTR_HI).contains(&reg_off) {
+                self.kff_ram[reg_off as usize].load(Ordering::Relaxed)
+            } else {
+                match reg_off {
+                    reg::READ_PTR_LO => self.read_ptr() as u8,
+                    reg::READ_PTR_HI => (self.read_ptr() >> 8) as u8,
+                    reg::WRITE_PTR_LO => self.write_ptr() as u8,
+                    _ => (self.write_ptr() >> 8) as u8,
+                }
+            };
+            return Some((byte, false));
+        }
+
+        None
+    }
+
+    /// Advances the `$DE00` FIFO read pointer by one byte (intended to run after driving `D0..D7`).
+    #[inline(always)]
+    pub fn advance_read_ptr(&self) {
+        let ptr = self.read_ptr();
+        self.set_read_ptr(ptr.wrapping_add(1));
+    }
+
     /// C64 bus read cycle callback. Returns `Some(byte)` when the cartridge drives the data bus.
     ///
     /// # Safety
@@ -132,28 +179,11 @@ impl KffMenuState {
         launcher_rom: &[u8; LAUNCHER_SIZE],
         dat_buf: *const u8,
     ) -> Option<u8> {
-        if (control & (ctrl::ROML | ctrl::ROMH)) != (ctrl::ROML | ctrl::ROMH) {
-            return Some(launcher_rom[(addr & 0x3FFF) as usize]);
+        let (byte, advance) = self.on_read_fast(control, addr, launcher_rom, dat_buf)?;
+        if advance {
+            self.advance_read_ptr();
         }
-
-        if (control & ctrl::IO1) == 0 {
-            let reg_off = (addr & 0xFF) as u8;
-            let byte = match reg_off {
-                reg::DATA => {
-                    let ptr = self.read_ptr();
-                    self.set_read_ptr(ptr.wrapping_add(1));
-                    core::ptr::read_volatile(dat_buf.add(ptr as usize))
-                }
-                reg::READ_PTR_LO => self.read_ptr() as u8,
-                reg::READ_PTR_HI => (self.read_ptr() >> 8) as u8,
-                reg::WRITE_PTR_LO => self.write_ptr() as u8,
-                reg::WRITE_PTR_HI => (self.write_ptr() >> 8) as u8,
-                _ => self.kff_ram[reg_off as usize].load(Ordering::Relaxed),
-            };
-            return Some(byte);
-        }
-
-        None
+        Some(byte)
     }
 
     /// C64 bus write cycle callback. Returns `Some(CartControlUpdate)` when `$DE02` changes mode.
@@ -340,5 +370,41 @@ mod tests {
         assert_eq!(unsafe { menu.on_read(io1_read, 0xDE05, &rom, dat_ptr) }, Some(0x12));
         assert_eq!(unsafe { menu.on_read(io1_read, 0xDE06, &rom, dat_ptr) }, Some(0x78));
         assert_eq!(unsafe { menu.on_read(io1_read, 0xDE07, &rom, dat_ptr) }, Some(0x56));
+    }
+
+    #[test]
+    fn fast_read_defers_fifo_pointer_increment_until_advance() {
+        let (rom, dat) = make_buffers();
+        let dat_ptr = dat.get() as *mut u8;
+        let menu = KffMenuState::new();
+        menu.init();
+
+        let io1_read = ctrl::WRITE | ctrl::ROML | ctrl::ROMH | ctrl::IO2;
+        menu.set_write_ptr(0);
+        unsafe { menu.stm_write_fifo(dat_ptr, &[0xAB, 0xCD]) };
+        menu.set_command(cmd::STATUS);
+
+        // Peek $DE00 does not move read_ptr until advance_read_ptr() is called
+        assert_eq!(
+            unsafe { menu.on_read_fast(io1_read, 0xDE00, &rom, dat_ptr) },
+            Some((0xAB, true))
+        );
+        assert_eq!(menu.read_ptr(), 0);
+        menu.advance_read_ptr();
+        assert_eq!(menu.read_ptr(), 1);
+
+        // Next $DE00 read fetches the second byte; non-FIFO reads do not request advance
+        assert_eq!(
+            unsafe { menu.on_read_fast(io1_read, 0xDE00, &rom, dat_ptr) },
+            Some((0xCD, true))
+        );
+        assert_eq!(
+            unsafe { menu.on_read_fast(io1_read, 0xDE01, &rom, dat_ptr) },
+            Some((cmd::STATUS, false))
+        );
+        assert_eq!(
+            unsafe { menu.on_read_fast(io1_read, 0xDE09, &rom, dat_ptr) },
+            Some((KFF_ID_VALUE, false))
+        );
     }
 }
