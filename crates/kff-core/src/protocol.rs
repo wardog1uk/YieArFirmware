@@ -147,6 +147,30 @@ pub fn format_parent_row() -> [u8; ROW_WIDTH] {
     row
 }
 
+/// Computes the FAT slice parameters for a browser page:
+/// `(row0_is_parent, fat_skip, fat_cap)`.
+///
+/// - In root (`!in_subdir`), every page holds up to `PAGE_ENTRIES` (16) FAT entries.
+/// - In a subdirectory, page 0 reserves row 0 for `".."` and holds `PAGE_ENTRIES - 1` (15)
+///   FAT entries (`0..15`), while page `p >= 1` has no `".."` row, starts at FAT index
+///   `15 + (p - 1) * 16`, and holds up to `PAGE_ENTRIES` (16) FAT entries.
+pub const fn dir_page_window(in_subdir: bool, page: usize) -> (bool, usize, usize) {
+    let row0_is_parent = in_subdir && page == 0;
+    let fat_skip = if !in_subdir {
+        page * PAGE_ENTRIES
+    } else if page == 0 {
+        0
+    } else {
+        (PAGE_ENTRIES - 1) + (page - 1) * PAGE_ENTRIES
+    };
+    let fat_cap = if row0_is_parent {
+        PAGE_ENTRIES - 1
+    } else {
+        PAGE_ENTRIES
+    };
+    (row0_is_parent, fat_skip, fat_cap)
+}
+
 /// Formats an ASCII string into a fixed-width space-padded C64 screen-code array.
 pub fn format_screen_padded<const N: usize>(ascii: &[u8]) -> [u8; N] {
     let mut out = [0x20u8; N];
@@ -194,5 +218,24 @@ mod tests {
         assert_eq!(row[35], ascii_to_screen_code(b'U'));
         assert_eq!(row[36], ascii_to_screen_code(b'P'));
         assert_eq!(row[37], ascii_to_screen_code(b'D'));
+    }
+
+    #[test]
+    fn dir_page_window_covers_subdir_entries_with_zero_gaps_and_16_row_cap() {
+        // Root directory: 0..16, 16..32, 32..48
+        assert_eq!(dir_page_window(false, 0), (false, 0, 16));
+        assert_eq!(dir_page_window(false, 1), (false, 16, 16));
+        assert_eq!(dir_page_window(false, 2), (false, 32, 16));
+
+        // Subdirectory: page 0 = ".." + 0..15 (16 rows); page 1 = 15..31 (16 rows); page 2 = 31..47
+        let mut expected_next = 0usize;
+        for page in 0..5 {
+            let (has_parent, skip, cap) = dir_page_window(true, page);
+            let total_rows = cap + usize::from(has_parent);
+            assert_eq!(total_rows, PAGE_ENTRIES);
+            assert_eq!(skip, expected_next);
+            expected_next += cap;
+        }
+        assert_eq!(expected_next, 15 + 4 * 16);
     }
 }

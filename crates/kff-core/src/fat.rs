@@ -446,10 +446,23 @@ impl FatVolume {
         }
     }
 
-    /// Converts a valid data cluster number (`>= 2`) to its starting LBA.
+    /// Converts a valid data cluster number (`2..total_clusters + 2`) to its starting LBA,
+    /// returning `Err(FatError::CorruptClusterChain)` if out of bounds or on arithmetic overflow.
     #[inline]
-    pub const fn cluster_to_lba(&self, cluster: u32) -> u32 {
-        self.data_start_lba + (cluster - 2) * (self.sectors_per_cluster as u32)
+    pub const fn checked_cluster_to_lba(&self, cluster: u32) -> Result<u32, FatError> {
+        let Some(max_cluster_excl) = self.total_clusters.checked_add(2) else {
+            return Err(FatError::CorruptClusterChain);
+        };
+        if cluster < 2 || cluster >= max_cluster_excl {
+            return Err(FatError::CorruptClusterChain);
+        }
+        let Some(rel) = (cluster - 2).checked_mul(self.sectors_per_cluster as u32) else {
+            return Err(FatError::CorruptClusterChain);
+        };
+        match self.data_start_lba.checked_add(rel) {
+            Some(lba) => Ok(lba),
+            None => Err(FatError::CorruptClusterChain),
+        }
     }
 
     /// Looks up the next cluster in the FAT chain, returning `Ok(None)` at EOF.
@@ -589,7 +602,7 @@ impl FatVolume {
                         return Err(FatError::CorruptClusterChain);
                     }
                     guard += 1;
-                    let base_lba = self.cluster_to_lba(clus);
+                    let base_lba = self.checked_cluster_to_lba(clus)?;
                     for s in 0..self.sectors_per_cluster as u32 {
                         dev.read_sector(base_lba + s, &mut sec)?;
                         if process_sector(&sec) {
@@ -629,7 +642,7 @@ impl FatVolume {
             }
             visited += 1;
 
-            let base_lba = self.cluster_to_lba(clus);
+            let base_lba = self.checked_cluster_to_lba(clus)?;
             for s in 0..self.sectors_per_cluster as u32 {
                 if written >= target_len {
                     break;
@@ -681,7 +694,7 @@ impl FatVolume {
             }
             visited += 1;
 
-            let base_lba = self.cluster_to_lba(clus);
+            let base_lba = self.checked_cluster_to_lba(clus)?;
             for s in 0..self.sectors_per_cluster as u32 {
                 if written >= target_len {
                     break;
@@ -951,5 +964,32 @@ mod tests {
             vol.read_file(&mut disk, &page[1], &mut out),
             Err(FatError::CorruptClusterChain)
         );
+    }
+
+    #[test]
+    fn rejects_out_of_range_initial_cluster_in_read_and_list() {
+        let mut disk = build_synthetic_fat32_disk();
+        let vol = FatVolume::mount(&mut disk).unwrap();
+
+        let mut bad_entry = DirEntry::empty();
+        bad_entry.size = 64;
+
+        for bad_cluster in [0u32, 1u32, vol.total_clusters + 2, u32::MAX] {
+            bad_entry.first_cluster = bad_cluster;
+            let mut out = [0u8; 64];
+            assert_eq!(
+                vol.read_file(&mut disk, &bad_entry, &mut out),
+                Err(FatError::CorruptClusterChain)
+            );
+            assert_eq!(
+                unsafe { vol.read_file_into_ptr(&mut disk, &bad_entry, out.as_mut_ptr(), out.len()) },
+                Err(FatError::CorruptClusterChain)
+            );
+            let mut page = [DirEntry::empty(); 2];
+            assert_eq!(
+                vol.list_page(&mut disk, DirId::Cluster(bad_cluster), 0, &mut page),
+                Err(FatError::CorruptClusterChain)
+            );
+        }
     }
 }

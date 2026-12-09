@@ -11,8 +11,8 @@ use kff_core::mappers::kff_menu::KffMenuState;
 use kff_core::memory_map::UPD_SIZE;
 use kff_core::petscii::ascii_to_screen_code;
 use kff_core::protocol::{
-    cmd, dir_flags, format_dir_row, format_parent_row, format_screen_padded, reply, StatusPacket,
-    PAGE_ENTRIES, PATH_DISPLAY_WIDTH,
+    cmd, dir_flags, dir_page_window, format_dir_row, format_parent_row, format_screen_padded,
+    reply, StatusPacket, PAGE_ENTRIES, PATH_DISPLAY_WIDTH,
 };
 use kff_core::upd::{validate_upd_ptr, UpdError, FW_NAME_SIZE};
 use kff_hal::{c64_bus, clock, flash, gpio, regs, sdio::SdioCard};
@@ -348,19 +348,7 @@ pub extern "C" fn kff_main() -> ! {
 
     loop {
         let in_subdir = depth > 0;
-        let row0_is_parent = in_subdir && page == 0;
-        let fat_skip = if !in_subdir {
-            page * PAGE_ENTRIES
-        } else if page == 0 {
-            0
-        } else {
-            (PAGE_ENTRIES - 1) + (page - 1) * PAGE_ENTRIES
-        };
-        let fat_cap = if row0_is_parent {
-            PAGE_ENTRIES - 1
-        } else {
-            PAGE_ENTRIES
-        };
+        let (row0_is_parent, fat_skip, fat_cap) = dir_page_window(in_subdir, page);
 
         let (fat_count, has_more) = match vol.list_page(
             &mut sd,
