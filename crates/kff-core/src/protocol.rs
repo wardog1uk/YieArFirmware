@@ -9,12 +9,29 @@
 //! - `$DE06..$DE07`: 16-bit LE write pointer into `dat_buffer`
 //! - `$DE09`: Cartridge ID register (`0x2A`)
 
-/// Fixed KFF/YieArFirmware presence ID at `$DE09`.
+use crate::fat::DirEntry;
+use crate::petscii::ascii_to_screen_code;
+
+/// Fixed KFF/YieArFlash presence ID at `$DE09`.
 pub const KFF_ID_VALUE: u8 = 0x2A;
 
 /// Warm-boot RAM signature stored at start of `SRAM2_SCRATCH` across `NVIC_SystemReset()`
 /// to force entry into the launcher menu (e.g., when the physical Menu button is pressed).
 pub const MENU_RAM_SIGNATURE: [u8; 12] = *b"YieAr:Menu!\0";
+
+/// Directory browser layout constants shared between STM32 firmware and C64 launcher.
+pub const PAGE_ENTRIES: usize = 16;
+pub const ROW_WIDTH: usize = 38;
+pub const PATH_DISPLAY_WIDTH: usize = 32;
+
+/// Bitflags in the `CMD_DIR_PAGE` header byte.
+pub mod dir_flags {
+    pub const HAS_PREV: u8 = 1 << 0;
+    pub const HAS_NEXT: u8 = 1 << 1;
+    pub const IN_SUBDIR: u8 = 1 << 2;
+    pub const IS_NTSC: u8 = 1 << 3;
+    pub const IS_FAT32: u8 = 1 << 4;
+}
 
 /// Register offsets within `$DE00..$DEFF` (`/IO1`).
 pub mod reg {
@@ -32,12 +49,19 @@ pub mod reg {
 /// Commands sent from STM32 -> C64 via `$DE01`.
 pub mod cmd {
     pub const NONE: u8 = 0x00;
+    /// Non-blocking banner message (`[len, screen_codes...]`); C64 replies `REPLY_OK` immediately.
     pub const MESSAGE: u8 = 0x01;
+    /// Blocking warning dialog (`[len, screen_codes...]`); C64 waits for key then replies `REPLY_OK`.
     pub const WARNING: u8 = 0x02;
-    pub const MENU: u8 = 0x08;
+    /// Flashing progress screen; C64 displays warning, replies `REPLY_OK`, and waits for reset.
+    pub const UPD_FLASHING: u8 = 0x03;
+    /// Directory browser page (`[flags, count, selected, page_no, path[32], rows[count][38]]`).
+    pub const DIR_PAGE: u8 = 0x0A;
+    /// `.upd` confirmation dialog (`[name_len, name_screen_codes[20]]`).
+    pub const UPD_CONFIRM: u8 = 0x0B;
     pub const WAIT_RESET: u8 = 0x0C;
     pub const SYNC: u8 = 0x55;
-    /// Milestone 1 status packet: `[is_ntsc, ccr1_lo, ccr1_hi, phi2_offset, ping_lo, ping_hi, last_echo, fw_version]`.
+    /// Status/diagnostic packet (`[is_ntsc, ccr1_lo, ccr1_hi, phi2_offset, ping_lo, ping_hi, echo, fw_ver]`).
     pub const STATUS: u8 = 0x56;
 }
 
@@ -45,12 +69,17 @@ pub mod cmd {
 pub mod reply {
     pub const OK: u8 = 0x80;
     pub const CANCEL: u8 = 0x81;
+    pub const CONFIRM_OK: u8 = 0x82;
+    pub const DIR_UP: u8 = 0x84;
+    pub const DIR_PREV: u8 = 0x85;
+    pub const SELECT: u8 = 0x86;
+    pub const DIR_NEXT: u8 = 0x87;
     pub const RESET: u8 = 0x8C;
-    /// Milestone 1 interactive ping request (C64 sends 1 echo byte via `$DE00`).
     pub const PING: u8 = 0x8D;
+    pub const STATUS: u8 = 0x8E;
 }
 
-/// Milestone 1 fixed 8-byte status payload transferred STM32 -> C64 via `$DE00`.
+/// Milestone 1/2 fixed 8-byte status payload transferred STM32 -> C64 via `$DE00`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatusPacket {
     pub is_ntsc: bool,
@@ -58,7 +87,7 @@ pub struct StatusPacket {
     pub phi2_offset: i8,
     pub ping_count: u16,
     pub last_echo: u8,
-    pub fw_version: u8, // High nibble = major, low nibble = minor (e.g. 0x01 = v0.1)
+    pub fw_version: u8, // High nibble = major, low nibble = minor (e.g. 0x02 = v0.2)
 }
 
 impl StatusPacket {
@@ -91,9 +120,47 @@ impl StatusPacket {
     }
 }
 
+/// Formats a `DirEntry` into a 38-byte C64 screen-code row: `[34-char name][space][3-char badge]`.
+pub fn format_dir_row(entry: &DirEntry) -> [u8; ROW_WIDTH] {
+    let mut row = [0x20u8; ROW_WIDTH]; // 0x20 = space in C64 screen codes
+    let name = entry.name_bytes();
+    let max_name = 34;
+    let copy_len = name.len().min(max_name);
+    for (i, &b) in name[..copy_len].iter().enumerate() {
+        row[i] = ascii_to_screen_code(b);
+    }
+    let badge = entry.kind.badge();
+    for (i, &b) in badge.iter().enumerate() {
+        row[35 + i] = ascii_to_screen_code(b);
+    }
+    row
+}
+
+/// Formats a synthetic `".."` parent-directory row (`[34-char name][space][DIR]`).
+pub fn format_parent_row() -> [u8; ROW_WIDTH] {
+    let mut row = [0x20u8; ROW_WIDTH];
+    row[0] = ascii_to_screen_code(b'.');
+    row[1] = ascii_to_screen_code(b'.');
+    row[35] = ascii_to_screen_code(b'D');
+    row[36] = ascii_to_screen_code(b'I');
+    row[37] = ascii_to_screen_code(b'R');
+    row
+}
+
+/// Formats an ASCII string into a fixed-width space-padded C64 screen-code array.
+pub fn format_screen_padded<const N: usize>(ascii: &[u8]) -> [u8; N] {
+    let mut out = [0x20u8; N];
+    let copy_len = ascii.len().min(N);
+    for (i, &b) in ascii[..copy_len].iter().enumerate() {
+        out[i] = ascii_to_screen_code(b);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fat::{FileKind, MAX_NAME_LEN};
 
     #[test]
     fn status_packet_roundtrip() {
@@ -103,9 +170,29 @@ mod tests {
             phi2_offset: -4,
             ping_count: 42,
             last_echo: 0xA5,
-            fw_version: 0x01,
+            fw_version: 0x02,
         };
         let bytes = pkt.to_bytes();
         assert_eq!(StatusPacket::from_bytes(bytes), pkt);
+    }
+
+    #[test]
+    fn formats_dir_row_into_38_c64_screen_codes() {
+        let mut name = [0u8; MAX_NAME_LEN];
+        name[..11].copy_from_slice(b"KFF_150.UPD");
+        let entry = DirEntry {
+            name,
+            name_len: 11,
+            is_dir: false,
+            first_cluster: 4,
+            size: 65536,
+            kind: FileKind::Upd,
+        };
+        let row = format_dir_row(&entry);
+        assert_eq!(row[0], ascii_to_screen_code(b'K'));
+        assert_eq!(row[11], 0x20);
+        assert_eq!(row[35], ascii_to_screen_code(b'U'));
+        assert_eq!(row[36], ascii_to_screen_code(b'P'));
+        assert_eq!(row[37], ascii_to_screen_code(b'D'));
     }
 }

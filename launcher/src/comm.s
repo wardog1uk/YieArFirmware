@@ -2,8 +2,9 @@
 
 .exportzp sp, sreg, regsave, regbank
 .exportzp ptr1, ptr2, ptr3, ptr4, tmp1, tmp2, tmp3, tmp4
-.export pusha, popa, pushax, popax, incsp1, incsp2, decsp2, ldax0sp, stax0sp
-.export addysp, incax1, incaxy, shrax4, staspidx, subeq0sp
+.export pusha, popa, pushax, popax, incsp1, incsp2, incsp4, incsp5, incsp6, incsp7
+.export decsp2, ldax0sp, ldaxysp, ldaxi, stax0sp, staxysp
+.export addysp, incax1, incax3, incaxy, decaxy, aslax1, shrax4, staspidx, subeq0sp
 .export _kff_read_id, _kff_ram_test, _kff_wait_cmd, _kff_write_reply
 .export _kff_read_byte, _kff_write_byte, _c64_getin, _c64_chrout
 
@@ -82,14 +83,26 @@ popax:
 
 ldax0sp:
         ldy #$01
+ldaxysp:
         lda (sp), y
         tax
         dey
         lda (sp), y
         rts
 
+ldaxi:
+        sta ptr1
+        stx ptr1 + 1
+        ldy #$01
+        lda (ptr1), y
+        tax
+        dey
+        lda (ptr1), y
+        rts
+
 stax0sp:
         ldy #$00
+staxysp:
         sta (sp), y
         iny
         pha
@@ -117,6 +130,22 @@ incsp2:
 @i2_hi2:
         inc sp + 1
         rts
+
+incsp4:
+        ldy #$04
+        jmp addysp
+
+incsp5:
+        ldy #$05
+        jmp addysp
+
+incsp6:
+        ldy #$06
+        jmp addysp
+
+incsp7:
+        ldy #$07
+        jmp addysp
 
 decsp2:
         lda sp
@@ -148,6 +177,14 @@ incax1:
 @ia1_done:
         rts
 
+incax3:
+        clc
+        adc #$03
+        bcc @ia3_done
+        inx
+@ia3_done:
+        rts
+
 incaxy:
         sty tmp1
         clc
@@ -155,6 +192,24 @@ incaxy:
         bcc @iay_done
         inx
 @iay_done:
+        rts
+
+decaxy:
+        sty tmp1
+        sec
+        sbc tmp1
+        bcs @day_done
+        dex
+@day_done:
+        rts
+
+aslax1:
+        asl a
+        pha
+        txa
+        rol a
+        tax
+        pla
         rts
 
 shrax4:
