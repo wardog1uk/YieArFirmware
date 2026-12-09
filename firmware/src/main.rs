@@ -257,8 +257,25 @@ fn handle_upd_selection(
     }
 }
 
+fn hex_nibble(n: u8) -> u8 {
+    if n < 10 {
+        b'0' + n
+    } else {
+        b'A' + (n - 10)
+    }
+}
+
+fn format_sdio_err(sta: u32) -> [u8; 32] {
+    let mut msg = *b"SDIO read error  STA=$00000000  ";
+    for i in 0..8 {
+        let shift = (7 - i) * 4;
+        msg[22 + i] = hex_nibble(((sta >> shift) & 0xF) as u8);
+    }
+    msg
+}
+
 fn mount_sd_and_fat(menu: &KffMenuState, dat: *mut u8, sd: &mut SdioCard) -> FatVolume {
-    let mut last_state: u8 = 0; // 1 = no card, 2 = exFAT, 3 = bad FS
+    let mut last_state: u8 = 0;
     loop {
         if sd.init().is_ok() {
             match FatVolume::mount(sd) {
@@ -273,6 +290,39 @@ fn mount_sd_and_fat(menu: &KffMenuState, dat: *mut u8, sd: &mut SdioCard) -> Fat
                             b"exFAT not supported. Format SD as FAT32",
                         );
                         last_state = 2;
+                    }
+                }
+                Err(FatError::IoError) => {
+                    let sta = sd.last_sta();
+                    sd.deinit();
+                    if last_state != 4 {
+                        let msg = format_sdio_err(sta);
+                        send_screen_banner(menu, dat, cmd::MESSAGE, &msg);
+                        last_state = 4;
+                    }
+                }
+                Err(FatError::UnsupportedFat12) => {
+                    sd.deinit();
+                    if last_state != 5 {
+                        send_screen_banner(
+                            menu,
+                            dat,
+                            cmd::MESSAGE,
+                            b"FAT12 not supported (use FAT16/FAT32)",
+                        );
+                        last_state = 5;
+                    }
+                }
+                Err(FatError::UnsupportedSectorSize) => {
+                    sd.deinit();
+                    if last_state != 6 {
+                        send_screen_banner(
+                            menu,
+                            dat,
+                            cmd::MESSAGE,
+                            b"Unsupported SD sector size (!= 512 B)",
+                        );
+                        last_state = 6;
                     }
                 }
                 Err(_) => {

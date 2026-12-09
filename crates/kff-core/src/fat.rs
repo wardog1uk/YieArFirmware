@@ -127,8 +127,8 @@ fn is_exfat_vbr(sec: &[u8; 512]) -> bool {
     &sec[3..11] == b"EXFAT   "
 }
 
-fn is_fat_partition_type(ptype: u8) -> bool {
-    matches!(ptype, 0x04 | 0x06 | 0x0B | 0x0C | 0x0E)
+fn has_vbr_jump_opcode(sec: &[u8; 512]) -> bool {
+    matches!(sec[0], 0xEB | 0xE9 | 0xE8)
 }
 
 fn lfn_checksum(short_name: &[u8]) -> u8 {
@@ -294,7 +294,12 @@ impl LfnAssembler {
 }
 
 impl FatVolume {
-    /// Mounts a FAT16 or FAT32 volume from sector 0 (MBR or superfloppy).
+    /// Mounts a FAT16 or FAT32 volume from sector 0 (superfloppy, MBR, or GPT).
+    ///
+    /// Order matches ChaN FatFs (`find_volume`):
+    /// 1. Check if sector 0 itself is a valid FAT16/FAT32 (or exFAT) VBR (superfloppy).
+    /// 2. If sector 0 is a GPT protective MBR (`ptype == 0xEE`), scan GPT partition entries.
+    /// 3. Scan all 4 MBR primary partition slots (`lba_start > 0`) regardless of type byte.
     pub fn mount<D: BlockDevice>(dev: &mut D) -> Result<Self, FatError> {
         let mut sec0 = [0u8; 512];
         dev.read_sector(0, &mut sec0)?;
@@ -303,56 +308,109 @@ impl FatVolume {
             return Err(FatError::UnsupportedExFat);
         }
 
+        // 1. Try superfloppy VBR first when sector 0 begins with an x86 jump/call opcode
+        //    (matching FatFs `check_fs`, avoiding false MBR matches on superfloppy boot code).
+        if has_vbr_jump_opcode(&sec0) {
+            match Self::parse_vbr(&sec0, 0) {
+                Ok(vol) => return Ok(vol),
+                Err(FatError::UnsupportedExFat) => return Err(FatError::UnsupportedExFat),
+                Err(_) => {}
+            }
+        }
+
         if sec0[510] != 0x55 || sec0[511] != 0xAA {
             return Err(FatError::InvalidBootSector);
         }
 
-        // First try locating a FAT partition in an MBR partition table (entries at 446..510).
-        let mut saw_exfat_candidate = false;
-        let mut fat_lba: Option<u32> = None;
+        // 2. Check for GPT protective MBR (first partition type 0xEE).
+        if sec0[446 + 4] == 0xEE {
+            if let Some(res) = Self::try_mount_gpt(dev) {
+                return res;
+            }
+        }
 
+        // 3. Scan all 4 MBR primary partition entries with non-zero LBA start.
+        let mut saw_exfat = false;
+        let mut saw_fat12 = false;
         for p in 0..4 {
             let off = 446 + p * 16;
-            let status = sec0[off];
-            let ptype = sec0[off + 4];
             let lba_start = read_u32_le(&sec0, off + 8);
-            let lba_len = read_u32_le(&sec0, off + 12);
-            if (status == 0x00 || status == 0x80) && lba_start > 0 && lba_len > 0 {
-                if is_fat_partition_type(ptype) {
-                    fat_lba = Some(lba_start);
-                    break;
-                }
-                if ptype == 0x07 {
-                    saw_exfat_candidate = true;
-                }
+            if lba_start == 0 {
+                continue;
             }
-        }
-
-        if let Some(part_lba) = fat_lba {
             let mut vbr = [0u8; 512];
-            dev.read_sector(part_lba, &mut vbr)?;
-            if is_exfat_vbr(&vbr) {
-                return Err(FatError::UnsupportedExFat);
+            if dev.read_sector(lba_start, &mut vbr).is_err() {
+                continue;
             }
-            return Self::parse_vbr(&vbr, part_lba);
-        }
-
-        // If an MBR had type 0x07 (exFAT/NTFS) and no FAT partition, check its VBR for exFAT.
-        if saw_exfat_candidate {
-            for p in 0..4 {
-                let off = 446 + p * 16;
-                if sec0[off + 4] == 0x07 {
-                    let lba_start = read_u32_le(&sec0, off + 8);
-                    let mut vbr = [0u8; 512];
-                    if lba_start > 0 && dev.read_sector(lba_start, &mut vbr).is_ok() && is_exfat_vbr(&vbr) {
-                        return Err(FatError::UnsupportedExFat);
-                    }
-                }
+            match Self::parse_vbr(&vbr, lba_start) {
+                Ok(vol) => return Ok(vol),
+                Err(FatError::UnsupportedExFat) => saw_exfat = true,
+                Err(FatError::UnsupportedFat12) => saw_fat12 = true,
+                Err(_) => {}
             }
         }
 
-        // Fallback: treat sector 0 directly as a superfloppy VBR.
+        if saw_exfat {
+            return Err(FatError::UnsupportedExFat);
+        }
+        if saw_fat12 {
+            return Err(FatError::UnsupportedFat12);
+        }
+
+        // Final fallback: attempt superfloppy parse even if jump opcode was omitted.
         Self::parse_vbr(&sec0, 0)
+    }
+
+    fn try_mount_gpt<D: BlockDevice>(dev: &mut D) -> Option<Result<Self, FatError>> {
+        let mut hdr = [0u8; 512];
+        if dev.read_sector(1, &mut hdr).is_err() || &hdr[0..8] != b"EFI PART" {
+            return None;
+        }
+        let pt_lba = u64::from_le_bytes([
+            hdr[72], hdr[73], hdr[74], hdr[75], hdr[76], hdr[77], hdr[78], hdr[79],
+        ]);
+        let num_entries = read_u32_le(&hdr, 80).min(128);
+        let entry_size = read_u32_le(&hdr, 84) as usize;
+        if pt_lba > u32::MAX as u64 || entry_size < 128 || entry_size > 512 || (512 % entry_size) != 0 {
+            return None;
+        }
+
+        let per_sec = 512 / entry_size;
+        let mut pt_sec = [0u8; 512];
+        let mut saw_exfat = false;
+        for idx in 0..num_entries as usize {
+            let sec_off = idx / per_sec;
+            let in_sec = (idx % per_sec) * entry_size;
+            if idx % per_sec == 0 && dev.read_sector(pt_lba as u32 + sec_off as u32, &mut pt_sec).is_err() {
+                break;
+            }
+            let entry = &pt_sec[in_sec..in_sec + entry_size];
+            // Skip unused entries (all-zero partition type GUID)
+            if entry[0..16].iter().all(|&b| b == 0) {
+                continue;
+            }
+            let first_lba = u64::from_le_bytes([
+                entry[32], entry[33], entry[34], entry[35], entry[36], entry[37], entry[38],
+                entry[39],
+            ]);
+            if first_lba == 0 || first_lba > u32::MAX as u64 {
+                continue;
+            }
+            let mut vbr = [0u8; 512];
+            if dev.read_sector(first_lba as u32, &mut vbr).is_err() {
+                continue;
+            }
+            match Self::parse_vbr(&vbr, first_lba as u32) {
+                Ok(vol) => return Some(Ok(vol)),
+                Err(FatError::UnsupportedExFat) => saw_exfat = true,
+                Err(_) => {}
+            }
+        }
+        if saw_exfat {
+            Some(Err(FatError::UnsupportedExFat))
+        } else {
+            None
+        }
     }
 
     fn parse_vbr(vbr: &[u8; 512], partition_lba: u32) -> Result<Self, FatError> {
@@ -991,5 +1049,54 @@ mod tests {
                 Err(FatError::CorruptClusterChain)
             );
         }
+    }
+
+    #[test]
+    fn mounts_superfloppy_even_with_mbr_like_bytes_and_mounts_gpt() {
+        // Superfloppy with EB jump opcode and misleading bytes at 446..462
+        let mut sfd = MemDisk::new(64);
+        let vbr = &mut sfd.sectors[0];
+        vbr[0] = 0xEB;
+        vbr[11..13].copy_from_slice(&512u16.to_le_bytes());
+        vbr[13] = 1;
+        vbr[14..16].copy_from_slice(&1u16.to_le_bytes());
+        vbr[16] = 1;
+        vbr[17..19].copy_from_slice(&16u16.to_le_bytes());
+        vbr[19..21].copy_from_slice(&5000u16.to_le_bytes());
+        vbr[22..24].copy_from_slice(&20u16.to_le_bytes());
+        vbr[446 + 4] = 0x0C; // Misleading boot code byte that used to trigger false MBR parse
+        vbr[446 + 8..446 + 12].copy_from_slice(&999_999u32.to_le_bytes());
+        vbr[446 + 12..446 + 16].copy_from_slice(&1000u32.to_le_bytes());
+        vbr[510] = 0x55;
+        vbr[511] = 0xAA;
+        let vol = FatVolume::mount(&mut sfd).expect("superfloppy must mount before MBR scan");
+        assert_eq!(vol.fat_type, FatType::Fat16);
+
+        // GPT protective MBR (0xEE) pointing to FAT32 partition at LBA 10
+        let mut gpt = MemDisk::new(32);
+        gpt.sectors[0][446 + 4] = 0xEE;
+        gpt.sectors[0][446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        gpt.sectors[0][510] = 0x55;
+        gpt.sectors[0][511] = 0xAA;
+        gpt.sectors[1][0..8].copy_from_slice(b"EFI PART");
+        gpt.sectors[1][72..80].copy_from_slice(&2u64.to_le_bytes()); // PT starts at LBA 2
+        gpt.sectors[1][80..84].copy_from_slice(&4u32.to_le_bytes()); // 4 entries
+        gpt.sectors[1][84..88].copy_from_slice(&128u32.to_le_bytes()); // 128 B each
+        gpt.sectors[2][0] = 0xA2; // Non-zero partition type GUID
+        gpt.sectors[2][32..40].copy_from_slice(&10u64.to_le_bytes()); // first_lba = 10
+        let gvbr = &mut gpt.sectors[10];
+        gvbr[0] = 0xEB;
+        gvbr[11..13].copy_from_slice(&512u16.to_le_bytes());
+        gvbr[13] = 1;
+        gvbr[14..16].copy_from_slice(&1u16.to_le_bytes());
+        gvbr[16] = 1;
+        gvbr[32..36].copy_from_slice(&70_000u32.to_le_bytes());
+        gvbr[36..40].copy_from_slice(&8u32.to_le_bytes());
+        gvbr[44..48].copy_from_slice(&2u32.to_le_bytes());
+        gvbr[510] = 0x55;
+        gvbr[511] = 0xAA;
+        let gvol = FatVolume::mount(&mut gpt).expect("GPT FAT32 must mount");
+        assert_eq!(gvol.fat_type, FatType::Fat32);
+        assert_eq!(gvol.partition_lba, 10);
     }
 }

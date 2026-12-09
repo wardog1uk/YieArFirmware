@@ -33,6 +33,7 @@ pub struct SdioCard {
     rca: u32,
     card_type: u8,
     initialized: bool,
+    last_sta: u32,
 }
 
 impl SdioCard {
@@ -41,7 +42,12 @@ impl SdioCard {
             rca: 0,
             card_type: 0,
             initialized: false,
+            last_sta: 0,
         }
+    }
+
+    pub fn last_sta(&self) -> u32 {
+        self.last_sta
     }
 
     pub fn is_initialized(&self) -> bool {
@@ -303,7 +309,7 @@ impl SdioCard {
         Ok(())
     }
 
-    fn read_single_block_once(&self, card_addr: u32, buf: &mut [u8; 512]) -> bool {
+    fn read_single_block_once(&mut self, card_addr: u32, buf: &mut [u8; 512]) -> bool {
         let mut resp = [0u32; 4];
         unsafe {
             write_reg(s::ICR, s::ICR_DATA_FLAGS);
@@ -318,18 +324,23 @@ impl SdioCard {
         if !self.send_cmd(17, card_addr, RespType::Short, &mut resp)
             || (resp[0] & 0xC058_0000) != 0
         {
+            self.last_sta = unsafe { read_reg(s::STA) } | 0x4000_0000;
+            unsafe {
+                write_reg(s::DCTRL, 0);
+                delay_us(2);
+            }
             return false;
         }
 
+        let dst = buf.as_mut_ptr() as *mut u32;
         let mut word_idx = 0usize;
         let mut sta;
         unsafe {
             loop {
                 sta = read_reg(s::STA);
                 if (sta & s::STA_RXDAVL) != 0 && word_idx < 128 {
-                    let w = read_reg(s::FIFO).to_le_bytes();
-                    let off = word_idx * 4;
-                    buf[off..off + 4].copy_from_slice(&w);
+                    // Direct 32-bit store avoids memcpy calls inside the 12 MHz FIFO loop.
+                    core::ptr::write_unaligned(dst.add(word_idx), read_reg(s::FIFO));
                     word_idx += 1;
                 }
                 if (sta & (s::STA_DATAEND | s::STA_TRX_ERRORS)) != 0 {
@@ -339,14 +350,20 @@ impl SdioCard {
 
             // Drain any residual words in the hardware FIFO
             while (read_reg(s::STA) & s::STA_RXDAVL) != 0 && word_idx < 128 {
-                let w = read_reg(s::FIFO).to_le_bytes();
-                let off = word_idx * 4;
-                buf[off..off + 4].copy_from_slice(&w);
+                core::ptr::write_unaligned(dst.add(word_idx), read_reg(s::FIFO));
                 word_idx += 1;
             }
         }
 
-        (sta & s::STA_TRX_ERRORS) == 0 && word_idx == 128
+        self.last_sta = sta;
+        if (sta & s::STA_TRX_ERRORS) != 0 || word_idx != 128 {
+            unsafe {
+                write_reg(s::DCTRL, 0);
+                delay_us(2);
+            }
+            return false;
+        }
+        true
     }
 }
 
@@ -365,6 +382,8 @@ impl BlockDevice for SdioCard {
 
         for _retry in 0..10 {
             if !self.check_ready(500) {
+                self.last_sta = unsafe { read_reg(s::STA) } | 0x8000_0000;
+                gpio::led_on();
                 return Err(FatError::IoError);
             }
             if self.read_single_block_once(card_addr, buf) {
