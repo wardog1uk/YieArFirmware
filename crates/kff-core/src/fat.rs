@@ -867,32 +867,24 @@ mod tests {
 
         // Root directory at cluster 2 (LBA 10):
         // Slot 0: "GAMES      " directory (cluster 3)
-        // Slot 1..2: LFN "YieArFlash_v0.1.upd" (2 LFN entries)
+        // Slot 1..2: LFN "YieArFirmware.upd" (2 LFN entries)
         // Slot 3: SFN "YIEARF~1UPD" (cluster 4, size 1200)
         let root = &mut disk.sectors[10];
         write_sfn_entry(&mut root[0..32], b"GAMES      ", 0x10, 3, 0);
 
         let sfn = b"YIEARF~1UPD";
         let csum = lfn_checksum(sfn);
-        let lfn2: [u16; 13] = [
-            b'0' as u16, b'.' as u16, b'1' as u16, b'.' as u16, b'u' as u16, b'p' as u16,
-            b'd' as u16, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
-        ];
         let lfn1: [u16; 13] = [
             b'Y' as u16, b'i' as u16, b'e' as u16, b'A' as u16, b'r' as u16, b'F' as u16,
-            b'l' as u16, b'a' as u16, b's' as u16, b'h' as u16, b'_' as u16, b'v' as u16,
-            b'0' as u16,
+            b'i' as u16, b'r' as u16, b'm' as u16, b'w' as u16, b'a' as u16, b'r' as u16,
+            b'e' as u16,
         ];
-        // Wait: "YieArFlash_v" is 12 chars, let's make exact 13 chars + 6 chars = "YieArFlash_v0.1.upd"
-        let mut lfn1_exact = lfn1;
-        lfn1_exact[12] = b'0' as u16;
-        let lfn2_exact: [u16; 13] = [
-            b'.' as u16, b'1' as u16, b'.' as u16, b'u' as u16, b'p' as u16, b'd' as u16,
-            0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
+        let lfn2: [u16; 13] = [
+            b'.' as u16, b'u' as u16, b'p' as u16, b'd' as u16, 0, 0xFFFF, 0xFFFF, 0xFFFF,
+            0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
         ];
-        let _ = lfn2;
-        write_lfn_entry(&mut root[32..64], 0x42, &lfn2_exact, csum);
-        write_lfn_entry(&mut root[64..96], 0x01, &lfn1_exact, csum);
+        write_lfn_entry(&mut root[32..64], 0x42, &lfn2, csum);
+        write_lfn_entry(&mut root[64..96], 0x01, &lfn1, csum);
         write_sfn_entry(&mut root[96..128], sfn, 0x20, 4, 1200);
 
         // Subdirectory GAMES at cluster 3 (LBA 11): contains "TEST.PRG"
@@ -925,7 +917,7 @@ mod tests {
         let (n2, more2) = vol.list_page(&mut disk, vol.root_dir(), 1, &mut page).unwrap();
         assert_eq!(n2, 1);
         assert!(!more2);
-        assert_eq!(page[0].name_bytes(), b"YieArFlash_v0.1.upd");
+        assert_eq!(page[0].name_bytes(), b"YieArFirmware.upd");
         assert_eq!(page[0].kind, FileKind::Upd);
         assert_eq!(page[0].size, 1200);
 

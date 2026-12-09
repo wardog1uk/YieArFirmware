@@ -1,5 +1,5 @@
-#ifndef YIEARFLASH_TYPES_H
-#define YIEARFLASH_TYPES_H
+#ifndef YIEARFIRMWARE_TYPES_H
+#define YIEARFIRMWARE_TYPES_H
 
 typedef unsigned char uint8_t;
 typedef signed char int8_t;

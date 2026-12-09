@@ -1,6 +1,6 @@
 //! STM32F405 internal Flash erase and word-programming driver.
 //!
-//! Because YieArFlash copies itself into SRAM1 and remaps `0x0000_0000` to SRAM1 at boot,
+//! Because Yie Ar Firmware copies itself into SRAM1 and remaps `0x0000_0000` to SRAM1 at boot,
 //! this module executes entirely from zero-wait-state RAM and can safely erase/program
 //! Flash Sectors 0..=3 (`0x0800_0000..0x0800_FFFF`) during in-system `.upd` updates.
 //!

@@ -1,4 +1,4 @@
-/* YieArFlash Milestone 2 C64 Launcher: SD File Browser, Bidirectional .UPD Updater & HW Info */
+/* Yie Ar Firmware Milestone 2 C64 Launcher: SD File Browser, Bidirectional .UPD Updater & HW Info */
 
 #include "types.h"
 
@@ -113,12 +113,12 @@ static void draw_topbar(const char *subtitle, uint8_t flags, uint8_t has_flags)
         SCREEN_RAM[i] = 0xA0; /* Reversed space */
         COLOR_RAM[i] = COL_CYAN;
     }
-    put_str_at(0, 1, "YieArFlash v0.2", COL_CYAN, 1);
+    put_str_at(0, 1, "Yie Ar Firmware v0.2", COL_CYAN, 1);
     if (has_flags) {
         put_str_at(0, 24, (flags & DIR_FLAG_IS_NTSC) ? "[NTSC]" : "[PAL ]", COL_CYAN, 1);
         put_str_at(0, 31, (flags & DIR_FLAG_IS_FAT32) ? "[FAT32]" : "[FAT16]", COL_CYAN, 1);
     } else {
-        put_str_at(0, 20, subtitle, COL_CYAN, 1);
+        put_str_at(0, 23, subtitle, COL_CYAN, 1);
     }
 }
 

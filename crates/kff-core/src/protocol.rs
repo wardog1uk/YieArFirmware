@@ -12,7 +12,7 @@
 use crate::fat::DirEntry;
 use crate::petscii::ascii_to_screen_code;
 
-/// Fixed KFF/YieArFlash presence ID at `$DE09`.
+/// Fixed KFF / Yie Ar Firmware presence ID at `$DE09`.
 pub const KFF_ID_VALUE: u8 = 0x2A;
 
 /// Warm-boot RAM signature stored at start of `SRAM2_SCRATCH` across `NVIC_SystemReset()`
