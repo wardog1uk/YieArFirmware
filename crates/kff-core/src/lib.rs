@@ -4,6 +4,7 @@
 extern crate std;
 
 pub mod bus;
+pub mod fat;
 pub mod mappers;
 pub mod memory_map;
 pub mod petscii;

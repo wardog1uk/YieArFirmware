@@ -134,6 +134,23 @@ pub fn delay_us(mut us: u32) {
     }
 }
 
+/// Starts the one-shot SysTick timer for `ms` milliseconds (clamped to `MAX_DELAY_US_CHUNK / 1000`).
+#[inline]
+pub fn timer_start_ms(ms: u32) {
+    let us = ms.saturating_mul(1000).min(MAX_DELAY_US_CHUNK).max(1);
+    let reload = us * SYSTICK_TICKS_PER_US - 1;
+    unsafe {
+        write_reg(scs::SYSTICK_LOAD, reload);
+        write_reg(scs::SYSTICK_VAL, 0);
+    }
+}
+
+/// Returns `true` once the SysTick countdown started by `timer_start_ms` has reached zero.
+#[inline]
+pub fn timer_elapsed() -> bool {
+    unsafe { (read_reg(scs::SYSTICK_CTRL) & scs::SYSTICK_CTRL_COUNTFLAG) != 0 }
+}
+
 /// Blocking millisecond delay.
 pub fn delay_ms(ms: u32) {
     for _ in 0..ms {

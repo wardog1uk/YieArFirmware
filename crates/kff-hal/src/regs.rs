@@ -205,6 +205,7 @@ pub mod rcc {
     pub const CR: u32 = BASE;
     pub const PLLCFGR: u32 = BASE + 0x04;
     pub const CFGR: u32 = BASE + 0x08;
+    pub const APB2RSTR: u32 = BASE + 0x24;
     pub const AHB1ENR: u32 = BASE + 0x30;
     pub const APB1ENR: u32 = BASE + 0x40;
     pub const APB2ENR: u32 = BASE + 0x44;
@@ -234,7 +235,9 @@ pub mod rcc {
 
     pub const APB1ENR_PWREN: u32 = 1 << 28;
     pub const APB2ENR_TIM1EN: u32 = 1 << 0;
+    pub const APB2ENR_SDIOEN: u32 = 1 << 11;
     pub const APB2ENR_SYSCFGEN: u32 = 1 << 14;
+    pub const APB2RSTR_SDIORST: u32 = 1 << 11;
 }
 
 /// STM32F405 PWR registers (`0x4000_7000`).
@@ -248,11 +251,86 @@ pub mod pwr {
 pub mod flash {
     pub const BASE: u32 = 0x4002_3C00;
     pub const ACR: u32 = BASE;
+    pub const KEYR: u32 = BASE + 0x04;
+    pub const SR: u32 = BASE + 0x0C;
+    pub const CR: u32 = BASE + 0x10;
+
     pub const ACR_LATENCY_MASK: u32 = 0x7;
     pub const ACR_LATENCY_5WS: u32 = 5;
     pub const ACR_PRFTEN: u32 = 1 << 8;
     pub const ACR_ICEN: u32 = 1 << 9;
     pub const ACR_DCEN: u32 = 1 << 10;
+
+    pub const KEY1: u32 = 0x4567_0123;
+    pub const KEY2: u32 = 0xCDEF_89AB;
+
+    pub const SR_ERR_MASK: u32 = 0xF0;
+    pub const SR_BSY: u32 = 1 << 16;
+
+    pub const CR_PG: u32 = 1 << 0;
+    pub const CR_SER: u32 = 1 << 1;
+    pub const CR_MER: u32 = 1 << 2;
+    pub const CR_SNB_POS: u32 = 3;
+    pub const CR_SNB_MASK: u32 = 0xF << 3;
+    pub const CR_PSIZE_MASK: u32 = 0b11 << 8;
+    pub const CR_PSIZE_X32: u32 = 0b10 << 8;
+    pub const CR_STRT: u32 = 1 << 16;
+    pub const CR_LOCK: u32 = 1 << 31;
+}
+
+/// STM32F405 SDIO peripheral registers (`0x4001_2C00`, 48 MHz SDIOCLK).
+pub mod sdio {
+    pub const BASE: u32 = 0x4001_2C00;
+    pub const POWER: u32 = BASE;
+    pub const CLKCR: u32 = BASE + 0x04;
+    pub const ARG: u32 = BASE + 0x08;
+    pub const CMD: u32 = BASE + 0x0C;
+    pub const RESP1: u32 = BASE + 0x14;
+    pub const RESP2: u32 = BASE + 0x18;
+    pub const RESP3: u32 = BASE + 0x1C;
+    pub const RESP4: u32 = BASE + 0x20;
+    pub const DTIMER: u32 = BASE + 0x24;
+    pub const DLEN: u32 = BASE + 0x28;
+    pub const DCTRL: u32 = BASE + 0x2C;
+    pub const STA: u32 = BASE + 0x34;
+    pub const ICR: u32 = BASE + 0x38;
+    pub const FIFO: u32 = BASE + 0x80;
+
+    pub const POWER_ON: u32 = 0b11;
+
+    pub const CLKCR_CLKDIV_MASK: u32 = 0xFF;
+    pub const CLKCR_CLKEN: u32 = 1 << 8;
+    pub const CLKCR_WIDBUS_MASK: u32 = 0b11 << 11;
+    pub const CLKCR_WIDBUS_4B: u32 = 0b01 << 11;
+
+    pub const CMD_INDEX_MASK: u32 = 0x3F;
+    pub const CMD_WAITRESP_SHORT: u32 = 0b01 << 6;
+    pub const CMD_WAITRESP_LONG: u32 = 0b11 << 6;
+    pub const CMD_CPSMEN: u32 = 1 << 10;
+
+    pub const DCTRL_DTEN: u32 = 1 << 0;
+    pub const DCTRL_DTDIR_READ: u32 = 1 << 1;
+    pub const DCTRL_DBLOCKSIZE_512: u32 = 9 << 4;
+
+    pub const STA_CCRCFAIL: u32 = 1 << 0;
+    pub const STA_DCRCFAIL: u32 = 1 << 1;
+    pub const STA_CTIMEOUT: u32 = 1 << 2;
+    pub const STA_DTIMEOUT: u32 = 1 << 3;
+    pub const STA_TXUNDERR: u32 = 1 << 4;
+    pub const STA_RXOVERR: u32 = 1 << 5;
+    pub const STA_CMDREND: u32 = 1 << 6;
+    pub const STA_CMDSENT: u32 = 1 << 7;
+    pub const STA_DATAEND: u32 = 1 << 8;
+    pub const STA_STBITERR: u32 = 1 << 9;
+    pub const STA_DBCKEND: u32 = 1 << 10;
+    pub const STA_CMDACT: u32 = 1 << 11;
+    pub const STA_RXDAVL: u32 = 1 << 21;
+
+    pub const STA_TRX_ERRORS: u32 =
+        STA_DCRCFAIL | STA_DTIMEOUT | STA_TXUNDERR | STA_RXOVERR | STA_STBITERR;
+    pub const ICR_CMD_FLAGS: u32 =
+        STA_CCRCFAIL | STA_CTIMEOUT | STA_CMDREND | STA_CMDSENT | (1 << 22) | (1 << 23);
+    pub const ICR_DATA_FLAGS: u32 = STA_TRX_ERRORS | STA_DATAEND | STA_DBCKEND;
 }
 
 /// STM32F405 SYSCFG registers (`0x4001_3800`).

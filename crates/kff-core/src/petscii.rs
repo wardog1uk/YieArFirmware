@@ -25,6 +25,28 @@ pub const fn ascii_to_petscii_shifted(c: u8) -> u8 {
     }
 }
 
+/// Converts a single ASCII byte to a C64 screen RAM code for the mixed-case charset (`$0E`).
+#[inline]
+pub const fn ascii_to_screen_code(c: u8) -> u8 {
+    if c >= b'a' && c <= b'z' {
+        c - b'a' + 1
+    } else if c >= b'A' && c <= b'Z' {
+        c - b'A' + 0x41
+    } else if c >= 0x20 && c <= 0x3F {
+        c
+    } else if c == b'@' {
+        0x00
+    } else if c == b'[' {
+        0x1B
+    } else if c == b']' {
+        0x1D
+    } else if c == b'_' {
+        0x64
+    } else {
+        0x2E // '.' fallback for unsupported glyphs
+    }
+}
+
 /// Converts a PETSCII byte slice into a NUL-terminated ASCII buffer of length `N`.
 /// Returns the number of non-NUL ASCII bytes written.
 pub fn convert_to_ascii<const N: usize>(src: &[u8]) -> ([u8; N], usize) {
