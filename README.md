@@ -39,16 +39,26 @@ YieArFirmware is currently at an early alpha milestone:
 
 **Prerequisites**: Rust toolchain (pinned in `rust-toolchain.toml`, including the `thumbv7em-none-eabihf` target), `make`, and `cc65` (`cc65`, `ca65`, `ld65`).
 
-```bash
-# Run host unit tests
-cargo test
+From the repository root, use `make` to build, test, or clean the whole project (Rust firmware, `xtask`, and C64 launcher):
 
-# Build and validate the 64 KB .upd firmware image
-cargo xtask build-upd
+```bash
+# Build everything (64 KB .upd firmware image and standalone launcher .prg)
+make
+
+# Run host unit tests
+make test
 
 # Show Flash/RAM size budget report
-cargo xtask size
+make size
+
+# Clean all Rust (target/) and launcher (launcher/build/) build artifacts
+make clean
+
+# List all available Make targets (upd, prg, launcher, etc.)
+make help
 ```
+
+You can also invoke Cargo directly (`cargo test`, `cargo xtask build-upd`, `cargo xtask build-prg`, `cargo xtask size`).
 
 > [!WARNING]
 > Again: **do not flash the resulting `.upd` file** unless you are prepared to recover your cartridge using STM32 USB DFU (`BOOT0` jumper) or SWD (ST-Link) with an official Kung Fu Flash firmware image.
