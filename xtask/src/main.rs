@@ -1,16 +1,43 @@
 mod elf;
+mod ui;
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::Instant;
 
-use kff_core::memory_map::{CCMRAM_SIZE, FIRMWARE_SIZE, LAUNCHER_SIZE, MIN_STACK_SIZE, UPD_SIZE};
-use kff_core::upd::validate_upd;
+use kff_core::memory_map::{
+    CCMRAM_CRT_SIZE, CCMRAM_SIZE, FIRMWARE_SIZE, LAUNCHER_SIZE, MIN_STACK_SIZE, SRAM1_DAT_SIZE,
+    SRAM2_SIZE, UPD_SIZE,
+};
+use kff_core::upd::{validate_upd, UpdInfo};
+use ui::{display_path, format_bytes, format_duration, format_num, BarTone, Style};
 
 const TARGET_TRIPLE: &str = "thumbv7em-none-eabihf";
 const UPD_OUTPUT_NAME: &str = "YieArFirmware_v0.1.upd";
+const FW_BIN_OUTPUT_NAME: &str = "yiearfirmware_fw.bin";
 const PRG_OUTPUT_NAME: &str = "yiearfirmware_launcher.prg";
+
+struct BuildArtifact {
+    label: &'static str,
+    path: String,
+    size: usize,
+    note: Option<&'static str>,
+}
+
+struct PackagedUpd {
+    fw: elf::ExtractedFirmware,
+    launcher_size: usize,
+    info_pal: UpdInfo,
+    fw_bin_path: PathBuf,
+    upd_path: PathBuf,
+}
+
+struct PackagedPrg {
+    prg_path: PathBuf,
+    size: usize,
+}
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -33,6 +60,11 @@ fn target_dir(root: &Path) -> PathBuf {
     }
 }
 
+fn is_verbose(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-v" || a == "--verbose")
+        || env::var("V").is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
 fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
     let status = cmd
         .status()
@@ -43,60 +75,229 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn build_firmware(root: &Path) -> Result<PathBuf, String> {
+fn build_firmware(root: &Path, ui: &Style, verbose: bool) -> Result<PathBuf, String> {
+    let start = Instant::now();
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    run_checked(
-        Command::new(cargo)
-            .current_dir(root)
-            .args([
-                "build",
-                "-p",
-                "yiearfirmware",
-                "--target",
-                TARGET_TRIPLE,
-                "--release",
-            ]),
-        "cargo build (firmware)",
-    )?;
-    Ok(target_dir(root)
+    ui.action(
+        "CARGO",
+        &format!("yiearfirmware {}", ui.dim(&format!("({TARGET_TRIPLE})"))),
+    );
+
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(root).args([
+        "build",
+        "-p",
+        "yiearfirmware",
+        "--target",
+        TARGET_TRIPLE,
+        "--release",
+    ]);
+    if !verbose {
+        cmd.arg("--quiet");
+    }
+    run_checked(&mut cmd, "cargo build (firmware)")?;
+
+    let elf_path = target_dir(root)
         .join(TARGET_TRIPLE)
         .join("release")
-        .join("yiearfirmware"))
+        .join("yiearfirmware");
+    ui.ok(&format!(
+        "{} {}",
+        display_path(root, &elf_path),
+        ui.dim(&format!("({})", format_duration(start.elapsed()))),
+    ));
+    Ok(elf_path)
 }
 
-fn build_launcher(root: &Path) -> Result<PathBuf, String> {
-    run_checked(
-        Command::new("make")
-            .current_dir(root.join("launcher"))
-            .arg("bin"),
-        "make bin (launcher)",
-    )?;
-    Ok(root.join("launcher/build/yiearfirmware_launcher.bin"))
+fn run_launcher_make(root: &Path, target: &str, verbose: bool) -> Result<(), String> {
+    let mut cmd = Command::new("make");
+    cmd.current_dir(root.join("launcher"));
+    if !verbose {
+        cmd.arg("--no-print-directory");
+    }
+    cmd.arg(format!("V={}", if verbose { 1 } else { 0 }))
+        .arg("MSG_PREFIX=launcher/")
+        .arg(target);
+    run_checked(&mut cmd, &format!("make {target} (launcher)"))
 }
 
-fn build_launcher_prg(root: &Path) -> Result<PathBuf, String> {
-    run_checked(
-        Command::new("make")
-            .current_dir(root.join("launcher"))
-            .arg("prg"),
-        "make prg (launcher)",
-    )?;
-    Ok(root.join("launcher/build").join(PRG_OUTPUT_NAME))
+fn build_launcher_bin(root: &Path, ui: &Style, verbose: bool) -> Result<PathBuf, String> {
+    let start = Instant::now();
+    run_launcher_make(root, "bin", verbose)?;
+    let bin_path = root.join("launcher/build/yiearfirmware_launcher.bin");
+    let size = fs::metadata(&bin_path).map(|m| m.len() as usize).unwrap_or(0);
+    ui.ok(&format!(
+        "{} {}",
+        display_path(root, &bin_path),
+        ui.dim(&format!(
+            "({}, {})",
+            format_bytes(size),
+            format_duration(start.elapsed())
+        )),
+    ));
+    Ok(bin_path)
 }
 
-fn print_size_report(fw: &elf::ExtractedFirmware, launcher_size: usize) {
+fn build_launcher_prg(root: &Path, ui: &Style, verbose: bool) -> Result<PathBuf, String> {
+    let start = Instant::now();
+    run_launcher_make(root, "prg", verbose)?;
+    let prg_path = root.join("launcher/build").join(PRG_OUTPUT_NAME);
+    let size = fs::metadata(&prg_path).map(|m| m.len() as usize).unwrap_or(0);
+    ui.ok(&format!(
+        "{} {}",
+        display_path(root, &prg_path),
+        ui.dim(&format!(
+            "({}, {})",
+            format_bytes(size),
+            format_duration(start.elapsed())
+        )),
+    ));
+    Ok(prg_path)
+}
+
+fn build_launcher_all(root: &Path, ui: &Style, verbose: bool) -> Result<(PathBuf, PathBuf), String> {
+    let start = Instant::now();
+    run_launcher_make(root, "all", verbose)?;
+    let bin_path = root.join("launcher/build/yiearfirmware_launcher.bin");
+    let prg_path = root.join("launcher/build").join(PRG_OUTPUT_NAME);
+    let bin_size = fs::metadata(&bin_path).map(|m| m.len() as usize).unwrap_or(0);
+    let prg_size = fs::metadata(&prg_path).map(|m| m.len() as usize).unwrap_or(0);
+    let elapsed = format_duration(start.elapsed());
+    ui.ok(&format!(
+        "{} {}",
+        display_path(root, &bin_path),
+        ui.dim(&format!("({}, {elapsed})", format_bytes(bin_size))),
+    ));
+    ui.ok(&format!(
+        "{} {}",
+        display_path(root, &prg_path),
+        ui.dim(&format!("({}, {elapsed})", format_bytes(prg_size))),
+    ));
+    Ok((bin_path, prg_path))
+}
+
+fn package_upd(
+    root: &Path,
+    elf_path: &Path,
+    launcher_path: &Path,
+    ui: &Style,
+) -> Result<PackagedUpd, String> {
+    let elf_bytes =
+        fs::read(elf_path).map_err(|e| format!("Failed reading {}: {e}", elf_path.display()))?;
+    let fw = elf::parse_and_extract(&elf_bytes)?;
+
+    let launcher_bytes = fs::read(launcher_path)
+        .map_err(|e| format!("Failed reading {}: {e}", launcher_path.display()))?;
+    if launcher_bytes.len() != LAUNCHER_SIZE {
+        return Err(format!(
+            "Launcher binary must be exactly {LAUNCHER_SIZE} bytes, got {}",
+            launcher_bytes.len()
+        ));
+    }
+
+    let mut upd = Vec::with_capacity(UPD_SIZE);
+    upd.extend_from_slice(&fw.padded_48k);
+    upd.extend_from_slice(&launcher_bytes);
+
+    // Gate: validate against both PAL and NTSC rules before writing output artifacts.
+    let info_pal = validate_upd(&upd, false)
+        .map_err(|e| format!("UPD validation failed (PAL): {e:?}"))?;
+    let _info_ntsc = validate_upd(&upd, true)
+        .map_err(|e| format!("UPD validation failed (NTSC): {e:?}"))?;
+    ui.action(
+        "VERIFY",
+        &format!(
+            "PAL & NTSC checks passed {}",
+            ui.dim(&format!(
+                "(\"{}\")",
+                String::from_utf8_lossy(info_pal.name_bytes())
+            ))
+        ),
+    );
+
+    let out_dir = target_dir(root);
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", out_dir.display()))?;
+    let fw_bin_path = out_dir.join(FW_BIN_OUTPUT_NAME);
+    let upd_path = out_dir.join(UPD_OUTPUT_NAME);
+    fs::write(&fw_bin_path, &fw.padded_48k)
+        .map_err(|e| format!("Failed writing {}: {e}", fw_bin_path.display()))?;
+    fs::write(&upd_path, &upd)
+        .map_err(|e| format!("Failed writing {}: {e}", upd_path.display()))?;
+
+    ui.action(
+        "PACK",
+        &format!(
+            "{} {}",
+            display_path(root, &fw_bin_path),
+            ui.dim(&format!("({})", format_bytes(fw.padded_48k.len()))),
+        ),
+    );
+    ui.action(
+        "PACK",
+        &format!(
+            "{} {}",
+            display_path(root, &upd_path),
+            ui.dim(&format!("({})", format_bytes(upd.len()))),
+        ),
+    );
+
+    Ok(PackagedUpd {
+        fw,
+        launcher_size: launcher_bytes.len(),
+        info_pal,
+        fw_bin_path,
+        upd_path,
+    })
+}
+
+fn stage_prg(root: &Path, prg_src: &Path, ui: &Style) -> Result<PackagedPrg, String> {
+    let prg_bytes =
+        fs::read(prg_src).map_err(|e| format!("Failed reading {}: {e}", prg_src.display()))?;
+    if prg_bytes.len() < 2 || prg_bytes[0] != 0x01 || prg_bytes[1] != 0x08 {
+        return Err(format!(
+            "Invalid PRG header in {} (expected $0801 load address)",
+            prg_src.display()
+        ));
+    }
+
+    let out_dir = target_dir(root);
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", out_dir.display()))?;
+    let prg_out = out_dir.join(PRG_OUTPUT_NAME);
+    fs::write(&prg_out, &prg_bytes)
+        .map_err(|e| format!("Failed writing {}: {e}", prg_out.display()))?;
+
+    ui.action(
+        "STAGE",
+        &format!(
+            "{} {}",
+            display_path(root, &prg_out),
+            ui.dim(&format!("({}, load $0801)", format_bytes(prg_bytes.len()))),
+        ),
+    );
+
+    Ok(PackagedPrg {
+        prg_path: prg_out,
+        size: prg_bytes.len(),
+    })
+}
+
+fn print_size_report(fw: &elf::ExtractedFirmware, launcher_size: usize, ui: &Style) {
     let fw_free = FIRMWARE_SIZE.saturating_sub(fw.used_bytes);
-    let fw_pct = (fw.used_bytes as f64 / FIRMWARE_SIZE as f64) * 100.0;
 
-    let mut ccm_sys_used = 0u32;
-    let mut ccm_crt_used = 0u32;
-    let mut sram1_dat_used = 0u32;
-    let mut sram2_scratch_used = 0u32;
+    let mut ccm_sys_used = 0usize;
+    let mut ccm_crt_used = 0usize;
+    let mut sram1_dat_used = 0usize;
+    let mut sram2_scratch_used = 0usize;
 
-    println!("\n=== YieArFirmware Resource Budget ===");
+    ui.section("Sections");
     println!(
-        "{:<18} {:>10} {:>10} {:>10}",
-        "Section", "VMA", "Size (B)", "Kind"
+        "  {} {} {} {}",
+        ui.dim(&format!("{:<16}", "Section")),
+        ui.dim(&format!("{:<10}", "VMA")),
+        ui.dim(&format!("{:>10}", "Size")),
+        ui.dim(&format!("{:>8}", "Region")),
     );
     for s in &fw.sections {
         if matches!(
@@ -110,126 +311,249 @@ fn print_size_report(fw: &elf::ExtractedFirmware, launcher_size: usize) {
                 | ".sram1_dat"
                 | ".sram2_scratch"
         ) {
+            let size_col = format!("{:>10}", format_bytes(s.size as usize));
+            let kind_raw = if s.is_nobits { "NOLOAD" } else { "FLASH" };
+            let kind_padded = format!("{kind_raw:>8}");
+            let kind_col = if s.is_nobits {
+                ui.dim(&kind_padded)
+            } else {
+                ui.cyan(&kind_padded)
+            };
             println!(
-                "{:<18} 0x{:08X} {:>10} {:>10}",
-                s.name,
-                s.vma,
-                s.size,
-                if s.is_nobits { "NOLOAD" } else { "FLASH" }
+                "  {:<16} 0x{:08X} {} {}",
+                s.name, s.vma, size_col, kind_col
             );
             match s.name.as_str() {
-                ".data" | ".bss" => ccm_sys_used += s.size,
-                ".ccm_crt" => ccm_crt_used += s.size,
-                ".sram1_dat" => sram1_dat_used += s.size,
-                ".sram2_scratch" => sram2_scratch_used += s.size,
+                ".data" | ".bss" => ccm_sys_used += s.size as usize,
+                ".ccm_crt" => ccm_crt_used += s.size as usize,
+                ".sram1_dat" => sram1_dat_used += s.size as usize,
+                ".sram2_scratch" => sram2_scratch_used += s.size as usize,
                 _ => {}
             }
         }
     }
 
-    let ccm_sys_total = (CCMRAM_SIZE / 2) as u32;
+    let ccm_sys_total = CCMRAM_SIZE - CCMRAM_CRT_SIZE;
     let stack_avail = ccm_sys_total.saturating_sub(ccm_sys_used);
 
-    println!("----------------------------------------------------");
-    println!(
-        "FLASH_FW  (48 KB): {:>6} / {:>6} B ({:>5.1}%), headroom {:>6} B",
-        fw.used_bytes, FIRMWARE_SIZE, fw_pct, fw_free
+    ui.section("Memory Budget");
+    ui.budget_row(
+        "FLASH_FW",
+        "48 KB",
+        fw.used_bytes,
+        FIRMWARE_SIZE,
+        BarTone::Usage,
+        &format!("({} B free)", format_num(fw_free as u64)),
     );
-    println!(
-        "LAUNCHER  (16 KB): {:>6} / {:>6} B",
-        launcher_size, LAUNCHER_SIZE
+    let (launcher_tone, launcher_note) = if launcher_size == 0 {
+        (BarTone::Missing, "(not built)")
+    } else {
+        (BarTone::Fixed, "(ROM image)")
+    };
+    ui.budget_row(
+        "LAUNCHER",
+        "16 KB",
+        launcher_size,
+        LAUNCHER_SIZE,
+        launcher_tone,
+        launcher_note,
     );
-    println!(
-        "CCMRAM_SYS(32 KB): {:>6} / {:>6} B, stack available {:>6} B (min {} B)",
-        ccm_sys_used, ccm_sys_total, stack_avail, MIN_STACK_SIZE
+    ui.budget_row(
+        "CCMRAM_SYS",
+        "32 KB",
+        ccm_sys_used,
+        ccm_sys_total,
+        BarTone::Stack {
+            avail: stack_avail,
+            min_required: MIN_STACK_SIZE,
+        },
+        &format!(
+            "({} B stack, min {} B)",
+            format_num(stack_avail as u64),
+            format_num(MIN_STACK_SIZE as u64),
+        ),
     );
-    println!("CCMRAM_CRT(32 KB): {:>6} / 32768 B (non-DMA)", ccm_crt_used);
-    println!("SRAM1_DAT (64 KB): {:>6} / 65536 B (DMA)", sram1_dat_used);
-    println!(
-        "SRAM2_SCR (16 KB): {:>6} / 16384 B (DMA)",
-        sram2_scratch_used
+    ui.budget_row(
+        "CCMRAM_CRT",
+        "32 KB",
+        ccm_crt_used,
+        CCMRAM_CRT_SIZE,
+        BarTone::Fixed,
+        "(non-DMA)",
+    );
+    ui.budget_row(
+        "SRAM1_DAT",
+        "64 KB",
+        sram1_dat_used,
+        SRAM1_DAT_SIZE,
+        BarTone::Fixed,
+        "(DMA)",
+    );
+    ui.budget_row(
+        "SRAM2_SCR",
+        "16 KB",
+        sram2_scratch_used,
+        SRAM2_SIZE,
+        BarTone::Fixed,
+        "(DMA)",
     );
 }
 
-fn cmd_build_upd() -> Result<(), String> {
-    let root = workspace_root();
-    let elf_path = build_firmware(&root)?;
-    let launcher_path = build_launcher(&root)?;
-
-    let elf_bytes =
-        fs::read(&elf_path).map_err(|e| format!("Failed reading {}: {e}", elf_path.display()))?;
-    let fw = elf::parse_and_extract(&elf_bytes)?;
-
-    let launcher_bytes = fs::read(&launcher_path)
-        .map_err(|e| format!("Failed reading {}: {e}", launcher_path.display()))?;
-    if launcher_bytes.len() != LAUNCHER_SIZE {
-        return Err(format!(
-            "Launcher binary must be exactly {LAUNCHER_SIZE} bytes, got {}",
-            launcher_bytes.len()
-        ));
-    }
-
-    let mut upd = Vec::with_capacity(UPD_SIZE);
-    upd.extend_from_slice(&fw.padded_48k);
-    upd.extend_from_slice(&launcher_bytes);
-
-    // Gate: validate against both PAL and NTSC rules before writing output artifact.
-    let info_pal = validate_upd(&upd, false)
-        .map_err(|e| format!("UPD validation failed (PAL): {e:?}"))?;
-    let _info_ntsc = validate_upd(&upd, true)
-        .map_err(|e| format!("UPD validation failed (NTSC): {e:?}"))?;
-
-    let out_dir = target_dir(&root);
-    fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("Failed creating {}: {e}", out_dir.display()))?;
-    let fw_bin_path = out_dir.join("yiearfirmware_fw.bin");
-    let upd_path = out_dir.join(UPD_OUTPUT_NAME);
-    fs::write(&fw_bin_path, &fw.padded_48k)
-        .map_err(|e| format!("Failed writing {}: {e}", fw_bin_path.display()))?;
-    fs::write(&upd_path, &upd)
-        .map_err(|e| format!("Failed writing {}: {e}", upd_path.display()))?;
-
-    print_size_report(&fw, launcher_bytes.len());
-    println!("\n=== UPD Verification Gate: PASS ===");
-    println!("Output image    : {} ({} bytes)", upd_path.display(), upd.len());
-    println!(
-        "Compat marker   : \"{}\"",
-        String::from_utf8_lossy(info_pal.name_bytes())
+fn print_verification(info: &UpdInfo, ui: &Style) {
+    ui.section("UPD Verification");
+    ui.kv("Status", &format!("{} {}", ui.green("PASS"), ui.dim("(PAL & NTSC)")));
+    ui.kv(
+        "Compat marker",
+        &format!("\"{}\"", String::from_utf8_lossy(info.name_bytes())),
     );
-    println!("ARM initial SP  : 0x{:08X}", info_pal.initial_sp);
-    println!("ARM Reset_Handl : 0x{:08X}", info_pal.reset_handler);
-    println!("C64 Reset Vec   : ${:04X}", info_pal.c64_reset_vector);
+    ui.kv("ARM Initial SP", &format!("0x{:08X}", info.initial_sp));
+    ui.kv("ARM Reset_Handler", &format!("0x{:08X}", info.reset_handler));
+    ui.kv("C64 Reset Vector", &format!("${:04X}", info.c64_reset_vector));
+}
+
+fn print_artifacts(artifacts: &[BuildArtifact], ui: &Style) {
+    ui.section("Artifacts");
+    let max_path = artifacts.iter().map(|a| a.path.len()).max().unwrap_or(0);
+    for art in artifacts {
+        let label_col = format!("{:<18}", art.label);
+        let path_col = format!("{:<width$}", art.path, width = max_path);
+        let size_col = format!("{:>10}", format_bytes(art.size));
+        match art.note {
+            Some(note) => println!(
+                "  {} {}  {}  {}",
+                ui.dim(&label_col),
+                path_col,
+                ui.bold(&size_col),
+                ui.dim(note),
+            ),
+            None => println!(
+                "  {} {}  {}",
+                ui.dim(&label_col),
+                path_col,
+                ui.bold(&size_col),
+            ),
+        }
+    }
+}
+
+fn cmd_build_all(ui: &Style, verbose: bool) -> Result<(), String> {
+    let total_start = Instant::now();
+    let root = workspace_root();
+    ui.banner("Build All");
+
+    ui.step(1, 3, "Firmware (STM32F405, release)");
+    let elf_path = build_firmware(&root, ui, verbose)?;
+
+    ui.step(2, 3, "Launcher (C64 ROM + PRG)");
+    let (launcher_bin, launcher_prg) = build_launcher_all(&root, ui, verbose)?;
+
+    ui.step(3, 3, "Package & Verify");
+    let upd = package_upd(&root, &elf_path, &launcher_bin, ui)?;
+    let prg = stage_prg(&root, &launcher_prg, ui)?;
+
+    print_size_report(&upd.fw, upd.launcher_size, ui);
+    print_verification(&upd.info_pal, ui);
+    print_artifacts(
+        &[
+            BuildArtifact {
+                label: "Firmware binary",
+                path: display_path(&root, &upd.fw_bin_path),
+                size: FIRMWARE_SIZE,
+                note: None,
+            },
+            BuildArtifact {
+                label: "UPD flash image",
+                path: display_path(&root, &upd.upd_path),
+                size: UPD_SIZE,
+                note: None,
+            },
+            BuildArtifact {
+                label: "Launcher PRG",
+                path: display_path(&root, &prg.prg_path),
+                size: prg.size,
+                note: Some("(load $0801)"),
+            },
+        ],
+        ui,
+    );
+
+    ui.finish_ok(&format!(
+        "Build succeeded in {}",
+        format_duration(total_start.elapsed())
+    ));
     Ok(())
 }
 
-fn cmd_build_prg() -> Result<(), String> {
+fn cmd_build_upd(ui: &Style, verbose: bool) -> Result<(), String> {
+    let total_start = Instant::now();
     let root = workspace_root();
-    let prg_src = build_launcher_prg(&root)?;
-    let prg_bytes =
-        fs::read(&prg_src).map_err(|e| format!("Failed reading {}: {e}", prg_src.display()))?;
-    if prg_bytes.len() < 2 || prg_bytes[0] != 0x01 || prg_bytes[1] != 0x08 {
-        return Err(format!(
-            "Invalid PRG header in {} (expected $0801 load address)",
-            prg_src.display()
-        ));
-    }
+    ui.banner("Build UPD");
 
-    let out_dir = target_dir(&root);
-    fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("Failed creating {}: {e}", out_dir.display()))?;
-    let prg_out = out_dir.join(PRG_OUTPUT_NAME);
-    fs::write(&prg_out, &prg_bytes)
-        .map_err(|e| format!("Failed writing {}: {e}", prg_out.display()))?;
+    ui.step(1, 3, "Firmware (STM32F405, release)");
+    let elf_path = build_firmware(&root, ui, verbose)?;
 
-    println!(
-        "Built launcher PRG: {} ({} bytes, load $0801)",
-        prg_out.display(),
-        prg_bytes.len()
+    ui.step(2, 3, "Launcher (C64 16 KB ROM)");
+    let launcher_bin = build_launcher_bin(&root, ui, verbose)?;
+
+    ui.step(3, 3, "Package & Verify");
+    let upd = package_upd(&root, &elf_path, &launcher_bin, ui)?;
+
+    print_size_report(&upd.fw, upd.launcher_size, ui);
+    print_verification(&upd.info_pal, ui);
+    print_artifacts(
+        &[
+            BuildArtifact {
+                label: "Firmware binary",
+                path: display_path(&root, &upd.fw_bin_path),
+                size: FIRMWARE_SIZE,
+                note: None,
+            },
+            BuildArtifact {
+                label: "UPD flash image",
+                path: display_path(&root, &upd.upd_path),
+                size: UPD_SIZE,
+                note: None,
+            },
+        ],
+        ui,
     );
+
+    ui.finish_ok(&format!(
+        "Build succeeded in {}",
+        format_duration(total_start.elapsed())
+    ));
     Ok(())
 }
 
-fn cmd_size() -> Result<(), String> {
+fn cmd_build_prg(ui: &Style, verbose: bool) -> Result<(), String> {
+    let total_start = Instant::now();
+    let root = workspace_root();
+    ui.banner("Build PRG");
+
+    ui.step(1, 2, "Launcher (C64 standalone PRG)");
+    let launcher_prg = build_launcher_prg(&root, ui, verbose)?;
+
+    ui.step(2, 2, "Stage & Verify");
+    let prg = stage_prg(&root, &launcher_prg, ui)?;
+
+    print_artifacts(
+        &[BuildArtifact {
+            label: "Launcher PRG",
+            path: display_path(&root, &prg.prg_path),
+            size: prg.size,
+            note: Some("(load $0801)"),
+        }],
+        ui,
+    );
+
+    ui.finish_ok(&format!(
+        "Build succeeded in {}",
+        format_duration(total_start.elapsed())
+    ));
+    Ok(())
+}
+
+fn cmd_size(ui: &Style) -> Result<(), String> {
     let root = workspace_root();
     let elf_path = target_dir(&root)
         .join(TARGET_TRIPLE)
@@ -239,29 +563,40 @@ fn cmd_size() -> Result<(), String> {
 
     let elf_bytes = fs::read(&elf_path).map_err(|_| {
         format!(
-            "Firmware ELF not found at {}. Run `cargo xtask build-upd` first.",
-            elf_path.display()
+            "Firmware ELF not found at {}. Run `make upd` or `cargo xtask build-upd` first.",
+            display_path(&root, &elf_path)
         )
     })?;
     let fw = elf::parse_and_extract(&elf_bytes)?;
-    let launcher_len = fs::metadata(&launcher_path).map(|m| m.len() as usize).unwrap_or(0);
-    print_size_report(&fw, launcher_len);
+    let launcher_len = fs::metadata(&launcher_path)
+        .map(|m| m.len() as usize)
+        .unwrap_or(0);
+
+    ui.banner("Resource Budget");
+    print_size_report(&fw, launcher_len, ui);
     Ok(())
 }
 
 fn main() -> ExitCode {
-    let arg = env::args().nth(1);
-    let result = match arg.as_deref() {
-        Some("build-upd") => cmd_build_upd(),
-        Some("build-prg") => cmd_build_prg(),
-        Some("size") => cmd_size(),
-        _ => Err("Usage: cargo xtask <build-upd|build-prg|size>".to_string()),
+    let args: Vec<String> = env::args().skip(1).collect();
+    let verbose = is_verbose(&args);
+    let subcmd = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+
+    let ui = Style::detect_stdout();
+    let result = match subcmd {
+        Some("build-all") => cmd_build_all(&ui, verbose),
+        Some("build-upd") => cmd_build_upd(&ui, verbose),
+        Some("build-prg") => cmd_build_prg(&ui, verbose),
+        Some("size") => cmd_size(&ui),
+        _ => Err(
+            "Usage: cargo xtask <build-all|build-upd|build-prg|size> [--verbose]".to_string(),
+        ),
     };
 
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            Style::detect_stderr().error(&msg);
             ExitCode::FAILURE
         }
     }

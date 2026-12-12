@@ -58,7 +58,7 @@ make clean
 make help
 ```
 
-You can also invoke Cargo directly (`cargo test`, `cargo xtask build-upd`, `cargo xtask build-prg`, `cargo xtask size`).
+Pass `V=1` to any `make` target to show full compiler, linker, and Cargo commands (or `NO_COLOR=1` to disable colored output). You can also invoke Cargo directly (`cargo test`, `cargo xtask build-all`, `cargo xtask build-upd`, `cargo xtask build-prg`, `cargo xtask size`).
 
 > [!WARNING]
 > Again: **do not flash the resulting `.upd` file** unless you are prepared to recover your cartridge using STM32 USB DFU (`BOOT0` jumper) or SWD (ST-Link) with an official Kung Fu Flash firmware image.
