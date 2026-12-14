@@ -1,10 +1,10 @@
 ; Self-contained cc65 minimal runtime helpers + C64/KFF mailbox I/O routines.
 
-.exportzp sp, sreg, regsave, regbank
+.exportzp sp, c_sp, sreg, regsave, regbank
 .exportzp ptr1, ptr2, ptr3, ptr4, tmp1, tmp2, tmp3, tmp4
 .export pusha, popa, pushax, popax, incsp1, incsp2, incsp4, incsp5, incsp6, incsp7
-.export decsp2, ldax0sp, ldaxysp, ldaxi, stax0sp, staxysp
-.export addysp, incax1, incax3, incaxy, decaxy, aslax1, shrax4, staspidx, subeq0sp
+.export decsp2, ldax0sp, ldaxysp, ldaxi, ldptr10sp, ldptr1ysp, stax0sp, staxysp
+.export addysp, addeq0sp, addeqysp, incax1, incax3, incaxy, decaxy, aslax1, shrax4, staspidx, subeq0sp
 .export _kff_read_id, _kff_ram_test, _kff_wait_cmd, _kff_write_reply
 .export _kff_read_byte, _kff_write_byte, _c64_getin, _c64_chrout
 
@@ -17,7 +17,8 @@ BSOUT        = $FFD2
 GETIN        = $FFE4
 
         .segment "ZEROPAGE"
-sp:      .res 2
+sp:
+c_sp:    .res 2
 sreg:    .res 2
 regsave: .res 4
 ptr1:    .res 2
@@ -98,6 +99,16 @@ ldaxi:
         tax
         dey
         lda (ptr1), y
+        rts
+
+ldptr10sp:
+        ldy #$01
+ldptr1ysp:
+        lda (sp), y
+        sta ptr1 + 1
+        dey
+        lda (sp), y
+        sta ptr1
         rts
 
 stax0sp:
@@ -241,6 +252,22 @@ staspidx:
         pla
         sta (ptr1), y
         jmp incsp2
+
+; Adds 16-bit (X:A) to 16-bit value at (sp)+Y; returns new value in (X:A)
+addeq0sp:
+        ldy #$00
+addeqysp:
+        clc
+        adc (sp), y
+        sta (sp), y
+        pha
+        iny
+        txa
+        adc (sp), y
+        sta (sp), y
+        tax
+        pla
+        rts
 
 ; Subtracts 16-bit (X:A) from 16-bit value at (sp); returns new value in (X:A)
 subeq0sp:
