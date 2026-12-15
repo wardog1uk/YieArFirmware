@@ -60,6 +60,16 @@ make help
 
 Pass `V=1` to any `make` target to show full compiler, linker, and Cargo commands (or `NO_COLOR=1` to disable colored output). You can also invoke Cargo directly (`cargo test`, `cargo xtask build-all`, `cargo xtask build-upd`, `cargo xtask build-prg`, `cargo xtask size`).
 
+### Testing the Launcher (`.prg`)
+
+The standalone PRG build (`make prg` or `make`, producing `target/yiearfirmware_launcher.prg`) links the unmodified launcher UI (`launcher/src/main.c`) against a built-in mock STM32 and virtual SD backend (`launcher/src/mock_stm32.c`), while the 16 KB cartridge ROM (`yiearfirmware_launcher.bin` inside `.upd`) continues to use real `$DE00..$DE09` hardware I/O.
+
+Load and run `target/yiearfirmware_launcher.prg` in a C64 emulator (e.g. VICE `x64sc target/yiearfirmware_launcher.prg`) or on a C64 without a Kung Fu Flash cartridge to interactively test:
+
+- **Paged file browser & navigation**: Multi-page root directory (`<`/`>`), subdirectories (`/FIRMWARE/`, `/GAMES/`, `/GAMES/CLASSIC/`, `/DEMOS/`, `/EMPTY/`), `..` / `DEL` parent navigation, and all file badges (`DIR`, `UPD`, `PRG`, `CRT`, `D64`, `T64`, `P00`, `TXT`).
+- **Firmware update dialogs**: Valid `.UPD` confirmation (`[Y]`/`[N]`) and simulated flashing + reboot, PAL-only `.UPD` blocking on NTSC, and error banners for corrupt/invalid `.UPD` files.
+- **Hardware diagnostics (`[I]`)**: Auto-detected PAL/NTSC video standard, simulated `PHI2` period, interactive `[SPACE]` ping/echo verification, `[B]` back, and `[R]` soft reboot.
+
 > [!WARNING]
 > Again: **do not flash the resulting `.upd` file** unless you are prepared to recover your cartridge using STM32 USB DFU (`BOOT0` jumper) or SWD (ST-Link) with an official Kung Fu Flash firmware image.
 

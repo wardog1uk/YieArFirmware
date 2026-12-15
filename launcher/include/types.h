@@ -40,7 +40,7 @@ typedef unsigned short uint16_t;
 #define PATH_DISPLAY_WIDTH  32
 #define FW_NAME_SIZE        20
 
-/* Hardware & mailbox routines implemented in src/comm.s */
+/* Hardware & mailbox routines: src/comm.s (CRT) or src/mock_stm32.c (PRG) */
 uint8_t __fastcall__ kff_read_id(void);
 uint8_t __fastcall__ kff_ram_test(uint8_t val);
 uint8_t __fastcall__ kff_wait_cmd(uint8_t prev_reply);
