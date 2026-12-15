@@ -1,0 +1,732 @@
+/*
+ * Mock STM32 + Virtual SD backend for standalone PRG launcher testing.
+ *
+ * Linked ONLY into yiearfirmware_launcher.prg (the 16 KB cartridge ROM links
+ * src/comm.s for real $DE00..$DE09 hardware I/O). Implements the exact same
+ * kff_* mailbox API and protocol state machine as firmware/src/main.rs so the
+ * unmodified launcher UI (main.o) can be exercised interactively in VICE or
+ * on a C64 without a Kung Fu Flash cartridge attached.
+ */
+
+#include "types.h"
+
+extern void prg_soft_reset(void);
+
+#define KERNAL_PALNTS (*(volatile uint8_t *)0x02A6)
+#define VIC_RASTER (*(volatile uint8_t *)0xD012)
+
+#define TX_BUF_SIZE 660
+#define RX_BUF_SIZE 8
+#define MAX_DIR_DEPTH 4
+
+#define STATE_BOOT_SYNC 0
+#define STATE_BOOT_BANNER 1
+#define STATE_DIR_PAGE 2
+#define STATE_WARNING 3
+#define STATE_UPD_CONFIRM 4
+#define STATE_UPD_FLASHING 5
+#define STATE_STATUS 6
+
+#define KIND_DIR 0
+#define KIND_UPD_OK 1
+#define KIND_UPD_PAL_ONLY 2
+#define KIND_UPD_BAD_SIZE 3
+#define KIND_UPD_NO_MARKER 4
+#define KIND_PRG 5
+#define KIND_P00 6
+#define KIND_CRT 7
+#define KIND_D64 8
+#define KIND_T64 9
+#define KIND_TXT 10
+#define KIND_OTHER 11
+
+#define DIR_ROOT 0
+#define DIR_FIRMWARE 1
+#define DIR_GAMES 2
+#define DIR_CLASSIC 3
+#define DIR_DEMOS 4
+#define DIR_EMPTY 5
+
+/* 4-byte power-of-2 entry struct so cc65 avoids multiply helpers. */
+typedef struct
+{
+    const char *name;
+    uint8_t kind;
+    uint8_t arg; /* subdir ID for KIND_DIR, target name ID for UPD */
+} MockEntry;
+
+static const char *const upd_targets[] = {
+    "Kung Fu Flash Y0.2 ",
+    "Kung Fu Flash v1.50",
+    "Kung Fu Flash v1.1 "};
+
+static const char *const dir_path_names[] = {
+    "",
+    "FIRMWARE",
+    "GAMES",
+    "CLASSIC",
+    "DEMOS",
+    "EMPTY"};
+
+static const char *const kind_badges[] = {
+    "DIR", /* KIND_DIR */
+    "UPD", /* KIND_UPD_OK */
+    "UPD", /* KIND_UPD_PAL_ONLY */
+    "UPD", /* KIND_UPD_BAD_SIZE */
+    "UPD", /* KIND_UPD_NO_MARKER */
+    "PRG", /* KIND_PRG */
+    "P00", /* KIND_P00 */
+    "CRT", /* KIND_CRT */
+    "D64", /* KIND_D64 */
+    "T64", /* KIND_T64 */
+    "TXT", /* KIND_TXT */
+    "   "  /* KIND_OTHER */
+};
+
+static const MockEntry root_entries[] = {
+    {"FIRMWARE", KIND_DIR, DIR_FIRMWARE},
+    {"GAMES", KIND_DIR, DIR_GAMES},
+    {"DEMOS", KIND_DIR, DIR_DEMOS},
+    {"EMPTY", KIND_DIR, DIR_EMPTY},
+    {"YieArFirmware_v0.2.upd", KIND_UPD_OK, 0},
+    {"KungFuFlash_v1.50.upd", KIND_UPD_OK, 1},
+    {"Yie_Ar_Kung-Fu.prg", KIND_PRG, 0},
+    {"Final_Cartridge_III.crt", KIND_CRT, 0},
+    {"Ultima_IV_Disk1.d64", KIND_D64, 0},
+    {"Impossible_Mission.t64", KIND_T64, 0},
+    {"Turrican_II.p00", KIND_P00, 0},
+    {"README.txt", KIND_TXT, 0},
+    {"Long_Filename_Truncation_Test_12345.prg", KIND_PRG, 0},
+    {"RAW_DATA.bin", KIND_OTHER, 0},
+    {"Boulder_Dash.prg", KIND_PRG, 0},
+    {"EasyFlash_Menu.crt", KIND_CRT, 0},
+    /* Page 2 */
+    {"Elite_1985.d64", KIND_D64, 0},
+    {"Wizball.t64", KIND_T64, 0},
+    {"CHANGELOG.txt", KIND_TXT, 0}};
+
+static const MockEntry firmware_entries[] = {
+    {"YieArFirmware_v0.2.upd", KIND_UPD_OK, 0},
+    {"KungFuFlash_v1.50.upd", KIND_UPD_OK, 1},
+    {"KFF_v1.1_PALOnly.upd", KIND_UPD_PAL_ONLY, 2},
+    {"BadSize_Corrupt.upd", KIND_UPD_BAD_SIZE, 0},
+    {"MissingMarker.upd", KIND_UPD_NO_MARKER, 0}};
+
+static const MockEntry games_entries[] = {
+    {"CLASSIC", KIND_DIR, DIR_CLASSIC},
+    {"Archon.prg", KIND_PRG, 0},
+    {"Armalyte.crt", KIND_CRT, 0},
+    {"Bruce_Lee.prg", KIND_PRG, 0},
+    {"California_Games.d64", KIND_D64, 0},
+    {"Delta.t64", KIND_T64, 0},
+    {"Giana_Sisters.prg", KIND_PRG, 0},
+    {"IK_Plus.p00", KIND_P00, 0},
+    {"Jumpman.prg", KIND_PRG, 0},
+    {"Katakis.d64", KIND_D64, 0},
+    {"Last_Ninja_2.d64", KIND_D64, 0},
+    {"Lode_Runner.prg", KIND_PRG, 0},
+    {"Maniac_Mansion.d64", KIND_D64, 0},
+    {"Montezuma.t64", KIND_T64, 0},
+    {"Nebulus.prg", KIND_PRG, 0},
+    /* Page 2 (15 FAT items + ".." fill Page 1) */
+    {"Paradroid.prg", KIND_PRG, 0},
+    {"Uridium.crt", KIND_CRT, 0}};
+
+static const MockEntry classic_entries[] = {
+    {"Yie_Ar_Kung-Fu.prg", KIND_PRG, 0},
+    {"Commando.crt", KIND_CRT, 0},
+    {"Bubble_Bobble.d64", KIND_D64, 0}};
+
+static const MockEntry demos_entries[] = {
+    {"Edge_of_Disgrace.d64", KIND_D64, 0},
+    {"Deus_Ex_Machina.prg", KIND_PRG, 0},
+    {"NOTES.txt", KIND_TXT, 0}};
+
+static const MockEntry *const dir_tables[] = {
+    root_entries,
+    firmware_entries,
+    games_entries,
+    classic_entries,
+    demos_entries,
+    (const MockEntry *)0};
+
+static const uint8_t dir_counts[] = {
+    (uint8_t)(sizeof(root_entries) / sizeof(root_entries[0])),
+    (uint8_t)(sizeof(firmware_entries) / sizeof(firmware_entries[0])),
+    (uint8_t)(sizeof(games_entries) / sizeof(games_entries[0])),
+    (uint8_t)(sizeof(classic_entries) / sizeof(classic_entries[0])),
+    (uint8_t)(sizeof(demos_entries) / sizeof(demos_entries[0])),
+    0};
+
+static uint8_t tx_buf[TX_BUF_SIZE];
+static uint16_t tx_pos;
+static uint16_t tx_len;
+
+static uint8_t rx_buf[RX_BUF_SIZE];
+static uint8_t rx_pos;
+
+static uint8_t initialized;
+static uint8_t is_ntsc;
+static uint8_t ram_scratch;
+static uint8_t mock_state;
+static uint8_t mock_cmd;
+
+static uint8_t dir_stack[MAX_DIR_DEPTH + 1];
+static uint8_t dir_depth;
+static uint8_t cur_page;
+static uint8_t cur_selected;
+static uint8_t cur_has_more;
+
+static uint16_t ping_count;
+static uint8_t last_echo;
+
+static uint8_t petscii_to_scr(uint8_t c)
+{
+    if (c >= 0xC1 && c <= 0xDA)
+    {
+        return (uint8_t)(c - 0x80);
+    }
+    if (c >= 0x41 && c <= 0x5A)
+    {
+        return (uint8_t)(c - 0x40);
+    }
+    if (c == 0x40)
+        return 0x00;
+    if (c == 0x5B)
+        return 0x1B;
+    if (c == 0x5D)
+        return 0x1D;
+    if (c == 0xA4)
+        return 0x64;
+    return c;
+}
+
+static void tx_reset(void)
+{
+    tx_pos = 0;
+    tx_len = 0;
+}
+
+static void tx_put(uint8_t b)
+{
+    if (tx_len < TX_BUF_SIZE)
+    {
+        tx_buf[tx_len] = b;
+        tx_len++;
+    }
+}
+
+static void wait_frames_or_key(uint8_t frames)
+{
+    while (frames > 0)
+    {
+        while (VIC_RASTER != 0xFF)
+        {
+            if (c64_getin() != 0)
+            {
+                return;
+            }
+        }
+        while (VIC_RASTER == 0xFF)
+        {
+            if (c64_getin() != 0)
+            {
+                return;
+            }
+        }
+        frames--;
+    }
+}
+
+static void queue_banner(uint8_t cmd_code, uint8_t next_state, const char *msg)
+{
+    uint8_t len = 0;
+    const char *p = msg;
+
+    while (*p && len < 120)
+    {
+        len++;
+        p++;
+    }
+
+    tx_reset();
+    tx_put(len);
+    p = msg;
+    while (len > 0)
+    {
+        tx_put(petscii_to_scr((uint8_t)*p++));
+        len--;
+    }
+
+    mock_state = next_state;
+    mock_cmd = cmd_code;
+}
+
+static void queue_upd_confirm(uint8_t target_idx)
+{
+    const char *name = upd_targets[target_idx];
+    uint8_t len = 0;
+    uint8_t i;
+    const char *p = name;
+
+    while (*p && len < FW_NAME_SIZE)
+    {
+        len++;
+        p++;
+    }
+
+    tx_reset();
+    tx_put(len);
+    for (i = 0; i < FW_NAME_SIZE; ++i)
+    {
+        if (i < len)
+        {
+            tx_put(petscii_to_scr((uint8_t)name[i]));
+        }
+        else
+        {
+            tx_put(0x20);
+        }
+    }
+
+    mock_state = STATE_UPD_CONFIRM;
+    mock_cmd = CMD_UPD_CONFIRM;
+}
+
+static void queue_status_packet(void)
+{
+    uint16_t phi2 = is_ntsc ? 163 : 167;
+
+    tx_reset();
+    tx_put(is_ntsc);
+    tx_put((uint8_t)(phi2 & 0xFF));
+    tx_put((uint8_t)(phi2 >> 8));
+    tx_put(0); /* phi2_offset */
+    tx_put((uint8_t)(ping_count & 0xFF));
+    tx_put((uint8_t)(ping_count >> 8));
+    tx_put(last_echo);
+    tx_put(0x02); /* fw_version v0.2 */
+
+    mock_state = STATE_STATUS;
+    mock_cmd = CMD_STATUS;
+}
+
+static void emit_dir_row(const char *name, const char *badge)
+{
+    uint8_t i;
+    const char *p = name;
+
+    for (i = 0; i < 34; ++i)
+    {
+        if (*p)
+        {
+            tx_put(petscii_to_scr((uint8_t)*p++));
+        }
+        else
+        {
+            tx_put(0x20);
+        }
+    }
+    tx_put(0x20);
+    tx_put(petscii_to_scr((uint8_t)badge[0]));
+    tx_put(petscii_to_scr((uint8_t)badge[1]));
+    tx_put(petscii_to_scr((uint8_t)badge[2]));
+}
+
+static void emit_path_display(void)
+{
+    uint8_t out_len = 0;
+    uint8_t d;
+
+    tx_put(petscii_to_scr('/'));
+    out_len++;
+
+    for (d = 1; d <= dir_depth; ++d)
+    {
+        const char *seg = dir_path_names[dir_stack[d]];
+        uint8_t seg_len = 0;
+        const char *p = seg;
+
+        while (*p)
+        {
+            seg_len++;
+            p++;
+        }
+        if ((uint8_t)(out_len + seg_len + 1) >= PATH_DISPLAY_WIDTH)
+        {
+            break;
+        }
+        p = seg;
+        while (*p)
+        {
+            tx_put(petscii_to_scr((uint8_t)*p++));
+            out_len++;
+        }
+        tx_put(petscii_to_scr('/'));
+        out_len++;
+    }
+
+    while (out_len < PATH_DISPLAY_WIDTH)
+    {
+        tx_put(0x20);
+        out_len++;
+    }
+}
+
+static uint8_t compute_fat_skip(uint8_t in_subdir, uint8_t page)
+{
+    uint8_t skip = 0;
+    uint8_t p = page;
+
+    if (!in_subdir)
+    {
+        while (p > 0)
+        {
+            skip = (uint8_t)(skip + PAGE_ENTRIES);
+            p--;
+        }
+        return skip;
+    }
+    if (page == 0)
+    {
+        return 0;
+    }
+    skip = (uint8_t)(PAGE_ENTRIES - 1);
+    p--;
+    while (p > 0)
+    {
+        skip = (uint8_t)(skip + PAGE_ENTRIES);
+        p--;
+    }
+    return skip;
+}
+
+static void queue_dir_page(void)
+{
+    uint8_t dir_id = dir_stack[dir_depth];
+    uint8_t in_subdir = (dir_depth > 0) ? 1 : 0;
+    uint8_t row0_parent = (in_subdir && cur_page == 0) ? 1 : 0;
+    uint8_t fat_skip = compute_fat_skip(in_subdir, cur_page);
+    uint8_t fat_cap = row0_parent ? (uint8_t)(PAGE_ENTRIES - 1) : (uint8_t)PAGE_ENTRIES;
+    uint8_t dir_total = dir_counts[dir_id];
+    uint8_t fat_count = 0;
+    uint8_t total_rows;
+    uint8_t flags = DIR_FLAG_IS_FAT32;
+    uint8_t i;
+    const MockEntry *entries = dir_tables[dir_id];
+
+    if (dir_total > fat_skip)
+    {
+        fat_count = (uint8_t)(dir_total - fat_skip);
+        if (fat_count > fat_cap)
+        {
+            fat_count = fat_cap;
+        }
+    }
+    cur_has_more = ((uint8_t)(fat_skip + fat_count) < dir_total) ? 1 : 0;
+
+    total_rows = (uint8_t)(row0_parent + fat_count);
+    if (total_rows == 0)
+    {
+        cur_selected = 0;
+    }
+    else if (cur_selected >= total_rows)
+    {
+        cur_selected = (uint8_t)(total_rows - 1);
+    }
+
+    if (cur_page > 0)
+    {
+        flags |= DIR_FLAG_HAS_PREV;
+    }
+    if (cur_has_more)
+    {
+        flags |= DIR_FLAG_HAS_NEXT;
+    }
+    if (in_subdir)
+    {
+        flags |= DIR_FLAG_IN_SUBDIR;
+    }
+    if (is_ntsc)
+    {
+        flags |= DIR_FLAG_IS_NTSC;
+    }
+
+    tx_reset();
+    tx_put(flags);
+    tx_put(total_rows);
+    tx_put(cur_selected);
+    tx_put(cur_page);
+    emit_path_display();
+
+    if (row0_parent)
+    {
+        emit_dir_row("..", "DIR");
+    }
+
+    if (entries != (const MockEntry *)0)
+    {
+        const MockEntry *e = entries;
+        for (i = 0; i < fat_skip; ++i)
+        {
+            ++e;
+        }
+        for (i = 0; i < fat_count; ++i)
+        {
+            emit_dir_row(e->name, kind_badges[e->kind]);
+            ++e;
+        }
+    }
+
+    mock_state = STATE_DIR_PAGE;
+    mock_cmd = CMD_DIR_PAGE;
+}
+
+static void handle_dir_select(uint8_t idx)
+{
+    uint8_t dir_id = dir_stack[dir_depth];
+    uint8_t in_subdir = (dir_depth > 0) ? 1 : 0;
+    uint8_t row0_parent = (in_subdir && cur_page == 0) ? 1 : 0;
+    uint8_t fat_skip = compute_fat_skip(in_subdir, cur_page);
+    uint8_t dir_total = dir_counts[dir_id];
+    uint8_t entry_idx;
+    uint8_t i;
+    const MockEntry *e;
+
+    cur_selected = idx;
+
+    if (row0_parent && idx == 0)
+    {
+        dir_depth--;
+        cur_page = 0;
+        cur_selected = 0;
+        queue_dir_page();
+        return;
+    }
+
+    entry_idx = (uint8_t)(fat_skip + idx - row0_parent);
+    if (entry_idx >= dir_total || dir_tables[dir_id] == (const MockEntry *)0)
+    {
+        queue_dir_page();
+        return;
+    }
+
+    e = dir_tables[dir_id];
+    for (i = 0; i < entry_idx; ++i)
+    {
+        ++e;
+    }
+
+    if (e->kind == KIND_DIR)
+    {
+        if (dir_depth < MAX_DIR_DEPTH)
+        {
+            dir_depth++;
+            dir_stack[dir_depth] = e->arg;
+            cur_page = 0;
+            cur_selected = 0;
+        }
+        queue_dir_page();
+    }
+    else if (e->kind == KIND_UPD_OK)
+    {
+        queue_upd_confirm(e->arg);
+    }
+    else if (e->kind == KIND_UPD_PAL_ONLY)
+    {
+        if (is_ntsc)
+        {
+            queue_banner(CMD_WARNING, STATE_WARNING, "Blocked: PAL-only v1.0/v1.1");
+        }
+        else
+        {
+            queue_upd_confirm(e->arg);
+        }
+    }
+    else if (e->kind == KIND_UPD_BAD_SIZE)
+    {
+        queue_banner(CMD_WARNING, STATE_WARNING, "UPD error: file must be 64 KB");
+    }
+    else if (e->kind == KIND_UPD_NO_MARKER)
+    {
+        queue_banner(CMD_WARNING, STATE_WARNING, "UPD error: missing KFF marker");
+    }
+    else
+    {
+        queue_banner(CMD_WARNING, STATE_WARNING, "Milestone 2: select a .UPD or DIR");
+    }
+}
+
+static void mock_ensure_init(void)
+{
+    if (!initialized)
+    {
+        initialized = 1;
+        is_ntsc = (KERNAL_PALNTS == 0) ? 1 : 0;
+        dir_depth = 0;
+        dir_stack[0] = DIR_ROOT;
+        cur_page = 0;
+        cur_selected = 0;
+        ping_count = 0;
+        last_echo = 0;
+        mock_state = STATE_BOOT_SYNC;
+        mock_cmd = CMD_SYNC;
+        tx_reset();
+        rx_pos = 0;
+    }
+}
+
+/* --- Public KFF Mailbox API (matches types.h) --- */
+
+uint8_t __fastcall__ kff_read_id(void)
+{
+    mock_ensure_init();
+    return KFF_ID_VALUE;
+}
+
+uint8_t __fastcall__ kff_ram_test(uint8_t val)
+{
+    mock_ensure_init();
+    ram_scratch = val;
+    return ram_scratch;
+}
+
+uint8_t __fastcall__ kff_wait_cmd(uint8_t prev_reply)
+{
+    (void)prev_reply;
+    mock_ensure_init();
+    return mock_cmd;
+}
+
+uint8_t __fastcall__ kff_read_byte(void)
+{
+    uint8_t b = 0;
+    mock_ensure_init();
+    if (tx_pos < tx_len)
+    {
+        b = tx_buf[tx_pos];
+        tx_pos++;
+    }
+    return b;
+}
+
+void __fastcall__ kff_write_byte(uint8_t byte)
+{
+    mock_ensure_init();
+    if (rx_pos < RX_BUF_SIZE)
+    {
+        rx_buf[rx_pos] = byte;
+        rx_pos++;
+    }
+}
+
+void __fastcall__ kff_write_reply(uint8_t reply)
+{
+    uint8_t rx0 = rx_buf[0];
+
+    mock_ensure_init();
+    rx_pos = 0;
+
+    if (mock_state == STATE_BOOT_SYNC)
+    {
+        queue_banner(CMD_MESSAGE, STATE_BOOT_BANNER,
+                     "PRG Test Mode: Mock STM32 + Virtual SD");
+    }
+    else if (mock_state == STATE_BOOT_BANNER)
+    {
+        wait_frames_or_key(50);
+        queue_dir_page();
+    }
+    else if (mock_state == STATE_DIR_PAGE)
+    {
+        if (reply == REPLY_DIR_NEXT)
+        {
+            if (cur_has_more)
+            {
+                cur_page++;
+                cur_selected = 0;
+            }
+            queue_dir_page();
+        }
+        else if (reply == REPLY_DIR_PREV)
+        {
+            if (cur_page > 0)
+            {
+                cur_page--;
+                cur_selected = 0;
+            }
+            queue_dir_page();
+        }
+        else if (reply == REPLY_DIR_UP)
+        {
+            if (dir_depth > 0)
+            {
+                dir_depth--;
+                cur_page = 0;
+                cur_selected = 0;
+            }
+            queue_dir_page();
+        }
+        else if (reply == REPLY_SELECT)
+        {
+            handle_dir_select(rx0);
+        }
+        else if (reply == REPLY_STATUS)
+        {
+            ping_count = 0;
+            last_echo = 0;
+            queue_status_packet();
+        }
+        else if (reply == REPLY_RESET)
+        {
+            prg_soft_reset();
+        }
+        else
+        {
+            queue_dir_page();
+        }
+    }
+    else if (mock_state == STATE_WARNING)
+    {
+        queue_dir_page();
+    }
+    else if (mock_state == STATE_UPD_CONFIRM)
+    {
+        if (reply == REPLY_CONFIRM_OK)
+        {
+            tx_reset();
+            mock_state = STATE_UPD_FLASHING;
+            mock_cmd = CMD_UPD_FLASHING;
+        }
+        else
+        {
+            queue_dir_page();
+        }
+    }
+    else if (mock_state == STATE_UPD_FLASHING)
+    {
+        wait_frames_or_key(100);
+        prg_soft_reset();
+    }
+    else if (mock_state == STATE_STATUS)
+    {
+        if (reply == REPLY_PING)
+        {
+            ping_count++;
+            last_echo = (uint8_t)(rx0 ^ 0x5A);
+            queue_status_packet();
+        }
+        else if (reply == REPLY_RESET)
+        {
+            prg_soft_reset();
+        }
+        else
+        {
+            queue_dir_page();
+        }
+    }
+    else
+    {
+        queue_dir_page();
+    }
+}

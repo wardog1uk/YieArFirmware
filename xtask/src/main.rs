@@ -471,7 +471,7 @@ fn cmd_build_all(ui: &Style, verbose: bool) -> Result<(), String> {
                 label: "Launcher PRG",
                 path: display_path(&root, &prg.prg_path),
                 size: prg.size,
-                note: Some("(load $0801)"),
+                note: Some("(load $0801, mock STM32)"),
             },
         ],
         ui,
@@ -541,7 +541,7 @@ fn cmd_build_prg(ui: &Style, verbose: bool) -> Result<(), String> {
             label: "Launcher PRG",
             path: display_path(&root, &prg.prg_path),
             size: prg.size,
-            note: Some("(load $0801)"),
+            note: Some("(load $0801, mock STM32)"),
         }],
         ui,
     );

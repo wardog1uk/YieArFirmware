@@ -3,6 +3,7 @@
 ; Self-contained BASIC SYS stub and startup requiring no external cc65 c64.lib.
 
 .export __STARTUP__ : absolute = 1
+.export _prg_soft_reset
 .import _main
 .import __RAM_START__, __RAM_SIZE__
 .import __BSS_RUN__, __BSS_SIZE__
@@ -30,11 +31,20 @@ basic_stub:
 @next_line:
         .word $0000             ; End of BASIC program
 
+_prg_soft_reset:
 prg_start:
         .assert prg_start = 2061, error, "BASIC stub SYS address must match prg_start"
 
         sei
+        ldx #$FF
+        txs
         cld
+
+        ; Disable blinking BASIC cursor and flush keyboard queue
+        lda #$01
+        sta $CC
+        lda #$00
+        sta $C6
 
         ; Zero BSS segment
         jsr zero_bss

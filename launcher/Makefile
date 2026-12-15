@@ -10,15 +10,17 @@ TARGET := $(BUILD_DIR)/yiearfirmware_launcher.bin
 PRG_TARGET := $(BUILD_DIR)/yiearfirmware_launcher.prg
 
 COMMON_OBJS := \
-	$(BUILD_DIR)/comm.o \
+	$(BUILD_DIR)/runtime.o \
 	$(BUILD_DIR)/main.o
 
 CRT_OBJS := \
 	$(BUILD_DIR)/crt0.o \
+	$(BUILD_DIR)/comm.o \
 	$(COMMON_OBJS)
 
 PRG_OBJS := \
 	$(BUILD_DIR)/crt0_prg.o \
+	$(BUILD_DIR)/mock_stm32.o \
 	$(COMMON_OBJS)
 
 COLOR_CHECK = [ -z "$${NO_COLOR:-}" ] && [ "$${TERM:-}" != "dumb" ] && { [ -t 1 ] || { [ -n "$${CLICOLOR_FORCE:-}" ] && [ "$${CLICOLOR_FORCE}" != "0" ]; }; }
@@ -78,11 +80,23 @@ $(BUILD_DIR)/main.o: $(BUILD_DIR)/main.s include/longbranch.mac | $(BUILD_DIR)
 	$(call LOG_TRANS,CA65,$<,$@)
 	$(Q)$(CA65) -t c64 -Iinclude -o $@ $<
 
+$(BUILD_DIR)/mock_stm32.s: src/mock_stm32.c include/types.h | $(BUILD_DIR)
+	$(call LOG_TRANS,CC65,$<,$@)
+	$(Q)$(CC65) -t c64 -O --static-locals -Iinclude -o $@ $<
+
+$(BUILD_DIR)/mock_stm32.o: $(BUILD_DIR)/mock_stm32.s include/longbranch.mac | $(BUILD_DIR)
+	$(call LOG_TRANS,CA65,$<,$@)
+	$(Q)$(CA65) -t c64 -Iinclude -o $@ $<
+
 $(BUILD_DIR)/crt0.o: src/crt0.s | $(BUILD_DIR)
 	$(call LOG_TRANS,CA65,$<,$@)
 	$(Q)$(CA65) -t c64 -Iinclude -o $@ $<
 
 $(BUILD_DIR)/crt0_prg.o: src/crt0_prg.s | $(BUILD_DIR)
+	$(call LOG_TRANS,CA65,$<,$@)
+	$(Q)$(CA65) -t c64 -Iinclude -o $@ $<
+
+$(BUILD_DIR)/runtime.o: src/runtime.s | $(BUILD_DIR)
 	$(call LOG_TRANS,CA65,$<,$@)
 	$(Q)$(CA65) -t c64 -Iinclude -o $@ $<
 
