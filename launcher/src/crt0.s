@@ -20,11 +20,11 @@ EASYFLASH_16K     = $07
 
 ; ------------------------------------------------------------------------
 ; 0x0000..0x0013 (.upd 0xC000..0xC013): 20-byte PETSCII compatibility marker
-; Decoded by stock KungFuFlash upd_load() via petscii_to_ascii() -> "Kung Fu Flash Y0.1 "
+; Decoded by stock KungFuFlash upd_load() via petscii_to_ascii() -> "Kung Fu Flash/YieAr"
 ; ------------------------------------------------------------------------
         .segment "LOWCODE"
 fw_compat_marker:
-        .asciiz "Kung Fu Flash Y0.1 "
+        .asciiz "Kung Fu Flash/YieAr"
 
 ; ------------------------------------------------------------------------
 ; 16K Cartridge Startup

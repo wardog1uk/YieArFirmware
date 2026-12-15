@@ -56,7 +56,7 @@ typedef struct
 } MockEntry;
 
 static const char *const upd_targets[] = {
-    "Kung Fu Flash Y0.2 ",
+    "Kung Fu Flash/YieAr",
     "Kung Fu Flash v1.50",
     "Kung Fu Flash v1.1 "};
 

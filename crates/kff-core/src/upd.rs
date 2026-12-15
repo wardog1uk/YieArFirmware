@@ -158,9 +158,9 @@ mod tests {
 
     #[test]
     fn accepts_valid_yiearfirmware_and_stock_images() {
-        let yiear = make_valid_upd(b"Kung Fu Flash Y0.1 ");
+        let yiear = make_valid_upd(b"Kung Fu Flash/YieAr");
         let info = validate_upd(&yiear, true).expect("YieArFirmware .upd must pass on NTSC");
-        assert_eq!(info.name_bytes(), b"Kung Fu Flash Y0.1 ");
+        assert_eq!(info.name_bytes(), b"Kung Fu Flash/YieAr");
         assert_eq!(info.initial_sp, ESTACK);
         assert_eq!(info.reset_handler, 0x0000_0195);
         assert_eq!(info.c64_reset_vector, 0xFB00);
@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn rejects_corrupt_structure_before_erase() {
-        let mut buf = make_valid_upd(b"Kung Fu Flash Y0.1 ");
+        let mut buf = make_valid_upd(b"Kung Fu Flash/YieAr");
         assert_eq!(
             validate_upd(&buf[..1024], false),
             Err(UpdError::InvalidLength(1024))
@@ -202,7 +202,7 @@ mod tests {
         );
 
         // Missing Thumb bit in Reset_Handler
-        let mut buf = make_valid_upd(b"Kung Fu Flash Y0.1 ");
+        let mut buf = make_valid_upd(b"Kung Fu Flash/YieAr");
         buf[4..8].copy_from_slice(&0x0000_0194u32.to_le_bytes());
         assert_eq!(
             validate_upd(&buf, false),
@@ -210,7 +210,7 @@ mod tests {
         );
 
         // Erased 6502 reset vector
-        let mut buf = make_valid_upd(b"Kung Fu Flash Y0.1 ");
+        let mut buf = make_valid_upd(b"Kung Fu Flash/YieAr");
         buf[0xFFFC..0xFFFE].copy_from_slice(&0xFFFFu16.to_le_bytes());
         assert_eq!(
             validate_upd(&buf, false),

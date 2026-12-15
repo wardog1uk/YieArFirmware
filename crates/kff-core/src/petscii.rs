@@ -79,7 +79,7 @@ mod tests {
 
     #[test]
     fn petscii_roundtrip_matches_stock_kff_marker() {
-        let ascii = b"Kung Fu Flash Y0.1 ";
+        let ascii = b"Kung Fu Flash/YieAr";
         let mut petscii = [0u8; 20];
         for (i, &b) in ascii.iter().enumerate() {
             petscii[i] = ascii_to_petscii_shifted(b);
