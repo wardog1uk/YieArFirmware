@@ -1,7 +1,6 @@
 /* Yie Ar Firmware Milestone 2 C64 Launcher: SD File Browser, Bidirectional .UPD Updater & HW Info */
 
 #include "types.h"
-#include "version.h"
 
 #define SCREEN_RAM   ((volatile uint8_t *)0x0400)
 #define COLOR_RAM    ((volatile uint8_t *)0xD800)
@@ -39,8 +38,8 @@ static const uint16_t row_offsets[25] = {
 static const char hex_digits[] = "0123456789ABCDEF";
 static uint8_t path_buf[PATH_DISPLAY_WIDTH];
 static uint8_t row_buf[ROW_WIDTH];
-static uint8_t msg_buf[120];
-static uint8_t status_buf[8];
+static uint8_t msg_buf[MAX_BANNER_LEN];
+static uint8_t status_buf[STATUS_PACKET_SIZE];
 static uint8_t upd_name_buf[FW_NAME_SIZE];
 
 static uint8_t petscii_to_scr(uint8_t c)
@@ -152,8 +151,8 @@ static void show_banner(uint8_t is_warning)
     uint8_t col = 1;
     uint8_t color = is_warning ? COL_YELLOW : COL_LTGREEN;
 
-    if (len > 120) {
-        len = 120;
+    if (len > MAX_BANNER_LEN) {
+        len = MAX_BANNER_LEN;
     }
     for (i = 0; i < len; ++i) {
         msg_buf[i] = kff_read_byte();
@@ -265,7 +264,7 @@ static void handle_status_screen(void)
         uint16_t ping_count;
         uint8_t last_echo;
 
-        for (i = 0; i < 8; ++i) {
+        for (i = 0; i < STATUS_PACKET_SIZE; ++i) {
             status_buf[i] = kff_read_byte();
         }
         phi2_ticks = (uint16_t)status_buf[1] | ((uint16_t)status_buf[2] << 8);

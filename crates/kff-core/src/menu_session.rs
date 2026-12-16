@@ -13,15 +13,14 @@ use crate::mappers::kff_menu::{Mailbox, PendingReply};
 use crate::memory_map::UPD_SIZE;
 use crate::petscii::ascii_to_screen_code;
 use crate::protocol::{
-    cmd, dir_flags, reply, StatusPacket, FW_VERSION_BYTE, PAGE_ENTRIES, PATH_DISPLAY_WIDTH,
-    ROW_WIDTH,
+    cmd, dir_flags, reply, StatusPacket, FW_VERSION_BYTE, MAX_BANNER_LEN, PAGE_ENTRIES,
+    PATH_DISPLAY_WIDTH, ROW_WIDTH,
 };
 use crate::shared_buffer::DatBuffer;
 use crate::upd::{validate_upd, UpdError, FW_NAME_SIZE};
 
 const MAX_DIR_DEPTH: usize = 8;
 const MOUNT_RETRY_DELAY_MS: u32 = 600;
-const MAX_BANNER_LEN: usize = 120;
 
 /// Snapshot of C64 bus timing and video standard supplied by the host adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -9,7 +9,6 @@
  */
 
 #include "types.h"
-#include "version.h"
 
 extern void prg_soft_reset(void);
 
@@ -244,7 +243,7 @@ static void queue_banner(uint8_t cmd_code, uint8_t next_state, const char *msg)
     uint8_t len = 0;
     const char *p = msg;
 
-    while (*p && len < 120)
+    while (*p && len < MAX_BANNER_LEN)
     {
         len++;
         p++;

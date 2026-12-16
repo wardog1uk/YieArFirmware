@@ -1,12 +1,14 @@
 CC65 := cc65
 CA65 := ca65
 LD65 := ld65
+CARGO ?= cargo
 
 V ?= 0
 MSG_PREFIX ?=
+PROTOCOL_H_READY ?= 0
 
 BUILD_DIR := build
-VERSION_H := $(BUILD_DIR)/version.h
+PROTOCOL_H := $(BUILD_DIR)/kff_protocol.h
 TARGET := $(BUILD_DIR)/yiearfirmware_launcher.bin
 PRG_TARGET := $(BUILD_DIR)/yiearfirmware_launcher.prg
 
@@ -73,34 +75,13 @@ prg: $(PRG_TARGET)
 $(BUILD_DIR):
 	$(Q)mkdir -p $(BUILD_DIR)
 
-$(VERSION_H): ../Cargo.toml | $(BUILD_DIR)
+ifeq ($(PROTOCOL_H_READY),0)
+$(PROTOCOL_H): ../Cargo.toml ../crates/kff-core/src/protocol.rs ../crates/kff-core/src/upd.rs | $(BUILD_DIR)
 	$(call LOG_LINK,GEN,$@)
-	$(Q)awk ' \
-		{ sub(/\r$$/, "") } \
-		/^\[/ { in_pkg = ($$0 == "[workspace.package]") } \
-		in_pkg && /^version[ \t]*=/ { \
-			gsub(/^[^"]*"|".*$$/, ""); \
-			full = $$0; \
-			has_pre = (index(full, "-") > 0); \
-			split(full, v, "."); \
-			maj = v[1] + 0; min = v[2] + 0; pat = v[3] + 0; \
-			if (maj > 15 || min > 15) { print "error: major/minor version must fit in 4 bits (0..=15)" > "/dev/stderr"; bad = 1; exit 1 } \
-			short = (!has_pre && pat == 0) ? (maj "." min) : full; \
-			byte = maj * 16 + min; \
-			printf "#ifndef YIEARFIRMWARE_VERSION_H\n"; \
-			printf "#define YIEARFIRMWARE_VERSION_H\n"; \
-			printf "#define FW_VERSION_MAJOR %d\n", maj; \
-			printf "#define FW_VERSION_MINOR %d\n", min; \
-			printf "#define FW_VERSION_PATCH %d\n", pat; \
-			printf "#define FW_VERSION_STR   \"%s\"\n", short; \
-			printf "#define FW_VERSION_BYTE  0x%02X\n", byte; \
-			printf "#endif\n"; \
-			found = 1; exit 0 \
-		} \
-		END { if (bad) exit 1; if (!found) { print "error: [workspace.package] version not found in ../Cargo.toml" > "/dev/stderr"; exit 1 } } \
-	' $< > $@.tmp && mv $@.tmp $@ || { rm -f $@.tmp; exit 1; }
+	$(Q)$(CARGO) -q xtask gen-protocol --quiet
+endif
 
-$(BUILD_DIR)/main.s: src/main.c include/types.h $(VERSION_H) | $(BUILD_DIR)
+$(BUILD_DIR)/main.s: src/main.c include/types.h $(PROTOCOL_H) | $(BUILD_DIR)
 	$(call LOG_TRANS,CC65,$<,$@)
 	$(Q)$(CC65) -t c64 -O --static-locals -Iinclude -I$(BUILD_DIR) -o $@ $<
 
@@ -108,7 +89,7 @@ $(BUILD_DIR)/main.o: $(BUILD_DIR)/main.s include/longbranch.mac | $(BUILD_DIR)
 	$(call LOG_TRANS,CA65,$<,$@)
 	$(Q)$(CA65) -t c64 -Iinclude -o $@ $<
 
-$(BUILD_DIR)/mock_stm32.s: src/mock_stm32.c include/types.h $(VERSION_H) | $(BUILD_DIR)
+$(BUILD_DIR)/mock_stm32.s: src/mock_stm32.c include/types.h $(PROTOCOL_H) | $(BUILD_DIR)
 	$(call LOG_TRANS,CC65,$<,$@)
 	$(Q)$(CC65) -t c64 -O --static-locals -Iinclude -I$(BUILD_DIR) -o $@ $<
 

@@ -1,4 +1,5 @@
 mod elf;
+mod protocol_gen;
 mod ui;
 
 use std::env;
@@ -113,7 +114,17 @@ fn build_firmware(root: &Path, ui: &Style, verbose: bool) -> Result<PathBuf, Str
     Ok(elf_path)
 }
 
-fn run_launcher_make(root: &Path, target: &str, verbose: bool) -> Result<(), String> {
+fn generate_protocol_header(root: &Path, ui: &Style, log_always: bool) -> Result<PathBuf, String> {
+    let header_path = root.join("launcher/build/kff_protocol.h");
+    let wrote = protocol_gen::write_if_changed(&header_path)?;
+    if wrote || log_always {
+        ui.action("GEN", &display_path(root, &header_path));
+    }
+    Ok(header_path)
+}
+
+fn run_launcher_make(root: &Path, target: &str, ui: &Style, verbose: bool) -> Result<(), String> {
+    generate_protocol_header(root, ui, false)?;
     let mut cmd = Command::new("make");
     cmd.current_dir(root.join("launcher"));
     if !verbose {
@@ -121,13 +132,14 @@ fn run_launcher_make(root: &Path, target: &str, verbose: bool) -> Result<(), Str
     }
     cmd.arg(format!("V={}", if verbose { 1 } else { 0 }))
         .arg("MSG_PREFIX=launcher/")
+        .arg("PROTOCOL_H_READY=1")
         .arg(target);
     run_checked(&mut cmd, &format!("make {target} (launcher)"))
 }
 
 fn build_launcher_bin(root: &Path, ui: &Style, verbose: bool) -> Result<PathBuf, String> {
     let start = Instant::now();
-    run_launcher_make(root, "bin", verbose)?;
+    run_launcher_make(root, "bin", ui, verbose)?;
     let bin_path = root.join("launcher/build/yiearfirmware_launcher.bin");
     let size = fs::metadata(&bin_path).map(|m| m.len() as usize).unwrap_or(0);
     ui.ok(&format!(
@@ -144,7 +156,7 @@ fn build_launcher_bin(root: &Path, ui: &Style, verbose: bool) -> Result<PathBuf,
 
 fn build_launcher_prg(root: &Path, ui: &Style, verbose: bool) -> Result<PathBuf, String> {
     let start = Instant::now();
-    run_launcher_make(root, "prg", verbose)?;
+    run_launcher_make(root, "prg", ui, verbose)?;
     let prg_path = root.join("launcher/build").join(PRG_OUTPUT_NAME);
     let size = fs::metadata(&prg_path).map(|m| m.len() as usize).unwrap_or(0);
     ui.ok(&format!(
@@ -161,7 +173,7 @@ fn build_launcher_prg(root: &Path, ui: &Style, verbose: bool) -> Result<PathBuf,
 
 fn build_launcher_all(root: &Path, ui: &Style, verbose: bool) -> Result<(PathBuf, PathBuf), String> {
     let start = Instant::now();
-    run_launcher_make(root, "all", verbose)?;
+    run_launcher_make(root, "all", ui, verbose)?;
     let bin_path = root.join("launcher/build/yiearfirmware_launcher.bin");
     let prg_path = root.join("launcher/build").join(PRG_OUTPUT_NAME);
     let bin_size = fs::metadata(&bin_path).map(|m| m.len() as usize).unwrap_or(0);
@@ -581,9 +593,21 @@ fn cmd_size(ui: &Style) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_gen_protocol(ui: &Style, quiet: bool) -> Result<(), String> {
+    let root = workspace_root();
+    if quiet {
+        let header_path = root.join("launcher/build/kff_protocol.h");
+        protocol_gen::write_if_changed(&header_path)?;
+    } else {
+        generate_protocol_header(&root, ui, true)?;
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let verbose = is_verbose(&args);
+    let quiet = args.iter().any(|a| a == "-q" || a == "--quiet");
     let subcmd = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
 
     let ui = Style::detect_stdout();
@@ -591,9 +615,11 @@ fn main() -> ExitCode {
         Some("build-all") => cmd_build_all(&ui, verbose),
         Some("build-upd") => cmd_build_upd(&ui, verbose),
         Some("build-prg") => cmd_build_prg(&ui, verbose),
+        Some("gen-protocol") => cmd_gen_protocol(&ui, quiet),
         Some("size") => cmd_size(&ui),
         _ => Err(
-            "Usage: cargo xtask <build-all|build-upd|build-prg|size> [--verbose]".to_string(),
+            "Usage: cargo xtask <build-all|build-upd|build-prg|gen-protocol|size> [--verbose]"
+                .to_string(),
         ),
     };
 

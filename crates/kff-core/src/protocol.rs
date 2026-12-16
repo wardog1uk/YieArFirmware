@@ -57,18 +57,48 @@ pub const FW_VERSION_SHORT: &str =
 /// to force entry into the launcher menu (e.g., when the physical Menu button is pressed).
 pub const MENU_RAM_SIGNATURE: [u8; 12] = *b"YieAr:Menu!\0";
 
-/// Directory browser layout constants shared between STM32 firmware and C64 launcher.
+/// Directory browser & banner layout constants shared between STM32 firmware and C64 Launcher.
 pub const PAGE_ENTRIES: usize = 16;
 pub const ROW_WIDTH: usize = 38;
 pub const PATH_DISPLAY_WIDTH: usize = 32;
+pub const MAX_BANNER_LEN: usize = 120;
 
-/// Bitflags in the `CMD_DIR_PAGE` header byte.
-pub mod dir_flags {
-    pub const HAS_PREV: u8 = 1 << 0;
-    pub const HAS_NEXT: u8 = 1 << 1;
-    pub const IN_SUBDIR: u8 = 1 << 2;
-    pub const IS_NTSC: u8 = 1 << 3;
-    pub const IS_FAT32: u8 = 1 << 4;
+macro_rules! define_u8_consts {
+    (
+        $(#[$mod_meta:meta])*
+        pub mod $mod_name:ident {
+            $(
+                $(#[$meta:meta])*
+                $name:ident = $val:expr;
+            )*
+        }
+    ) => {
+        $(#[$mod_meta])*
+        pub mod $mod_name {
+            $(
+                $(#[$meta])*
+                pub const $name: u8 = $val;
+            )*
+
+            /// Exhaustive `(name, value)` table used by `xtask` to emit C protocol headers.
+            pub const ALL: &[(&str, u8)] = &[
+                $(
+                    (stringify!($name), $name),
+                )*
+            ];
+        }
+    };
+}
+
+define_u8_consts! {
+    /// Bitflags in the `CMD_DIR_PAGE` header byte.
+    pub mod dir_flags {
+        HAS_PREV = 1 << 0;
+        HAS_NEXT = 1 << 1;
+        IN_SUBDIR = 1 << 2;
+        IS_NTSC = 1 << 3;
+        IS_FAT32 = 1 << 4;
+    }
 }
 
 /// Register offsets within `$DE00..$DEFF` (`/IO1`).
@@ -84,37 +114,40 @@ pub mod reg {
     pub const ID: u8 = 0x09;
 }
 
-/// Commands sent from STM32 -> C64 via `$DE01`.
-pub mod cmd {
-    pub const NONE: u8 = 0x00;
-    /// Non-blocking banner message (`[len, screen_codes...]`); C64 replies `REPLY_OK` immediately.
-    pub const MESSAGE: u8 = 0x01;
-    /// Blocking warning dialog (`[len, screen_codes...]`); C64 waits for key then replies `REPLY_OK`.
-    pub const WARNING: u8 = 0x02;
-    /// Flashing progress screen; C64 displays warning, replies `REPLY_OK`, and waits for reset.
-    pub const UPD_FLASHING: u8 = 0x03;
-    /// Directory browser page (`[flags, count, selected, page_no, path[32], rows[count][38]]`).
-    pub const DIR_PAGE: u8 = 0x0A;
-    /// `.upd` confirmation dialog (`[name_len, name_screen_codes[20]]`).
-    pub const UPD_CONFIRM: u8 = 0x0B;
-    pub const WAIT_RESET: u8 = 0x0C;
-    pub const SYNC: u8 = 0x55;
-    /// Status/diagnostic packet (`[is_ntsc, ccr1_lo, ccr1_hi, phi2_offset, ping_lo, ping_hi, echo, fw_ver]`).
-    pub const STATUS: u8 = 0x56;
+define_u8_consts! {
+    /// Commands sent from STM32 -> C64 via `$DE01`.
+    pub mod cmd {
+        NONE = 0x00;
+        /// Non-blocking banner message (`[len, screen_codes...]`); C64 replies `REPLY_OK` immediately.
+        MESSAGE = 0x01;
+        /// Blocking warning dialog (`[len, screen_codes...]`); C64 waits for key then replies `REPLY_OK`.
+        WARNING = 0x02;
+        /// Flashing progress screen; C64 displays warning, replies `REPLY_OK`, and waits for reset.
+        UPD_FLASHING = 0x03;
+        /// Directory browser page (`[flags, count, selected, page_no, path[32], rows[count][38]]`).
+        DIR_PAGE = 0x0A;
+        /// `.upd` confirmation dialog (`[name_len, name_screen_codes[20]]`).
+        UPD_CONFIRM = 0x0B;
+        SYNC = 0x55;
+        /// Status/diagnostic packet (`[is_ntsc, ccr1_lo, ccr1_hi, phi2_offset, ping_lo, ping_hi, echo, fw_ver]`).
+        STATUS = 0x56;
+    }
 }
 
-/// Replies sent from C64 -> STM32 via `$DE01`.
-pub mod reply {
-    pub const OK: u8 = 0x80;
-    pub const CANCEL: u8 = 0x81;
-    pub const CONFIRM_OK: u8 = 0x82;
-    pub const DIR_UP: u8 = 0x84;
-    pub const DIR_PREV: u8 = 0x85;
-    pub const SELECT: u8 = 0x86;
-    pub const DIR_NEXT: u8 = 0x87;
-    pub const RESET: u8 = 0x8C;
-    pub const PING: u8 = 0x8D;
-    pub const STATUS: u8 = 0x8E;
+define_u8_consts! {
+    /// Replies sent from C64 -> STM32 via `$DE01`.
+    pub mod reply {
+        OK = 0x80;
+        CANCEL = 0x81;
+        CONFIRM_OK = 0x82;
+        DIR_UP = 0x84;
+        DIR_PREV = 0x85;
+        SELECT = 0x86;
+        DIR_NEXT = 0x87;
+        RESET = 0x8C;
+        PING = 0x8D;
+        STATUS = 0x8E;
+    }
 }
 
 /// Milestone 1/2 fixed 8-byte status payload transferred STM32 -> C64 via `$DE00`.
