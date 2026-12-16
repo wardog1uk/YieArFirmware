@@ -4,14 +4,30 @@
 
 use crate::regs::{gpio, modify_reg, read_reg, write_reg};
 
-const PC13_SET: u32 = 1 << 13;
-const PC13_RESET: u32 = 1 << (13 + 16);
-const PC14_SET: u32 = 1 << 14;
-const PC15_SET: u32 = 1 << 15;
+/// KungFuFlash Rev 1/2 PCB BSRR pin masks (single source shared with `c64_bus`).
+pub mod pins {
+    /// Status LED (`PC13`, active-low).
+    pub const PC13_LED_OFF: u32 = 1 << 13;
+    pub const PC13_LED_ON: u32 = 1 << (13 + 16);
 
-const PA9_SET: u32 = 1 << 9;
-const PA10_SET: u32 = 1 << 10;
-const PA15_SET: u32 = 1 << 15;
+    /// C64 `/GAME` (`PC14`, open-drain active-low).
+    pub const PC14_GAME_HIGH: u32 = 1 << 14;
+    pub const PC14_GAME_LOW: u32 = 1 << (14 + 16);
+
+    /// C64 `/EXROM` (`PC15`, open-drain active-low).
+    pub const PC15_EXROM_HIGH: u32 = 1 << 15;
+    pub const PC15_EXROM_LOW: u32 = 1 << (15 + 16);
+
+    /// C64 `/IRQ` (`PA9`) and `/NMI` (`PA10`), open-drain active-low.
+    pub const PA9_IRQ_HIGH: u32 = 1 << 9;
+    pub const PA10_NMI_HIGH: u32 = 1 << 10;
+
+    /// C64 `/RESET` transistor driver (`PA15`, active-high asserts `/RESET`).
+    pub const PA15_RESET_ASSERT: u32 = 1 << 15;
+    pub const PA15_RESET_RELEASE: u32 = 1 << (15 + 16);
+}
+
+use pins::*;
 
 /// Places all C64 bus pins in a safe quiescent state at power-on:
 /// - Address bus (`PB0..PB15`) and Data bus (`PC0..PC7`) as inputs (no contention)
@@ -43,7 +59,10 @@ pub fn init_safe_pins() {
         );
 
         // Status LED (PC13 off = high), /GAME (PC14 high), /EXROM (PC15 high).
-        write_reg(gpio::GPIOC_BASE + gpio::BSRR, PC13_SET | PC14_SET | PC15_SET);
+        write_reg(
+            gpio::GPIOC_BASE + gpio::BSRR,
+            PC13_LED_OFF | PC14_GAME_HIGH | PC15_EXROM_HIGH,
+        );
         // PC14 & PC15 open-drain.
         modify_reg(gpio::GPIOC_BASE + gpio::OTYPER, 0, (1 << 14) | (1 << 15));
         // PC13..PC15 outputs.
@@ -54,7 +73,7 @@ pub fn init_safe_pins() {
         );
 
         // /IRQ (PA9 high), /NMI (PA10 high) open-drain outputs.
-        write_reg(gpio::GPIOA_BASE + gpio::BSRR, PA9_SET | PA10_SET);
+        write_reg(gpio::GPIOA_BASE + gpio::BSRR, PA9_IRQ_HIGH | PA10_NMI_HIGH);
         modify_reg(gpio::GPIOA_BASE + gpio::OTYPER, 0, (1 << 9) | (1 << 10));
         modify_reg(
             gpio::GPIOA_BASE + gpio::MODER,
@@ -63,7 +82,7 @@ pub fn init_safe_pins() {
         );
 
         // Hold C64 in reset (PA15 high = active).
-        write_reg(gpio::GPIOA_BASE + gpio::BSRR, PA15_SET);
+        write_reg(gpio::GPIOA_BASE + gpio::BSRR, PA15_RESET_ASSERT);
         modify_reg(gpio::GPIOA_BASE + gpio::MODER, 0b11 << 30, 0b01 << 30);
     }
 }
@@ -72,7 +91,7 @@ pub fn init_safe_pins() {
 #[inline(always)]
 pub fn led_on() {
     unsafe {
-        write_reg(gpio::GPIOC_BASE + gpio::BSRR, PC13_RESET);
+        write_reg(gpio::GPIOC_BASE + gpio::BSRR, PC13_LED_ON);
     }
 }
 
@@ -80,7 +99,7 @@ pub fn led_on() {
 #[inline(always)]
 pub fn led_off() {
     unsafe {
-        write_reg(gpio::GPIOC_BASE + gpio::BSRR, PC13_SET);
+        write_reg(gpio::GPIOC_BASE + gpio::BSRR, PC13_LED_OFF);
     }
 }
 
@@ -89,7 +108,7 @@ pub fn led_off() {
 pub fn led_toggle() {
     unsafe {
         let odr = read_reg(gpio::GPIOC_BASE + gpio::ODR);
-        if (odr & PC13_SET) != 0 {
+        if (odr & PC13_LED_OFF) != 0 {
             led_on();
         } else {
             led_off();

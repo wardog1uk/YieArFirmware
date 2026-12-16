@@ -27,14 +27,20 @@ fn panic(_info: &PanicInfo) -> ! {
     }
 }
 
+fn reboot_to_menu(disable_bus: bool) -> ! {
+    if disable_bus {
+        c64_bus::disable_and_reset();
+    }
+    gpio::led_off();
+    memory::set_menu_signature();
+    regs::system_reset();
+}
+
 /// Physical Menu button (`PA4` rising edge, NVIC priority 15): cleanly resets C64 and STM32 back to menu.
 #[no_mangle]
 pub unsafe extern "C" fn EXTI4_IRQHandler() {
     if c64_bus::take_menu_button_irq() {
-        c64_bus::disable_and_reset();
-        gpio::led_off();
-        memory::set_menu_signature();
-        regs::system_reset();
+        reboot_to_menu(true);
     }
 }
 
@@ -89,7 +95,10 @@ struct Stm32Host {
 
 impl BlockDevice for Stm32Host {
     fn read_sector(&mut self, lba: u32, buf: &mut [u8; 512]) -> Result<(), FatError> {
-        self.sd.read_sector(lba, buf)
+        gpio::led_toggle();
+        let res = self.sd.read_sector(lba, buf);
+        gpio::led_on();
+        res
     }
 }
 
@@ -145,17 +154,18 @@ impl MenuHost for Stm32Host {
 pub extern "C" fn kff_main() -> ! {
     clock::configure_system_clocks();
     gpio::init_safe_pins();
-    c64_bus::init_interface();
 
     let _warm_menu_boot = memory::take_menu_signature();
     let _ = core::hint::black_box(memory::CRT_RAM_BUF.as_ptr());
 
     MAILBOX.init();
-    c64_bus::set_cart_control(CartControlUpdate {
-        mode: CartMode::Ultimax,
-        led_on: true,
-    });
-    c64_bus::install_bus_handler(kff_menu_bus_handler);
+    c64_bus::init_interface(
+        kff_menu_bus_handler,
+        CartControlUpdate {
+            mode: CartMode::Ultimax,
+            led_on: true,
+        },
+    );
     c64_bus::enable_menu_button_irq();
 
     let phi2_offset: i8 = 0;
@@ -167,17 +177,8 @@ pub extern "C" fn kff_main() -> ! {
     };
 
     match MenuSession::new(MAILBOX).run(&mut host) {
-        MenuExit::RebootToMenu => {
-            c64_bus::disable_and_reset();
-            gpio::led_off();
-            memory::set_menu_signature();
-            regs::system_reset();
-        }
-        MenuExit::FlashComplete => {
-            gpio::led_off();
-            memory::set_menu_signature();
-            regs::system_reset();
-        }
+        MenuExit::RebootToMenu => reboot_to_menu(true),
+        MenuExit::FlashComplete => reboot_to_menu(false),
         MenuExit::FlashFailed => loop {
             gpio::led_toggle();
             clock::delay_ms(60);

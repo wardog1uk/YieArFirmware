@@ -1,6 +1,12 @@
 //! STM32F405RGT6 168 MHz system clock, SysTick delay, FPU latency config, and DWT cycle counter.
 
+#[cfg(debug_assertions)]
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use crate::regs::{dsb, flash, isb, modify_reg, pwr, rcc, read_reg, scs, write_reg};
+
+#[cfg(debug_assertions)]
+static SYSTICK_IN_USE: AtomicBool = AtomicBool::new(false);
 
 /// External crystal oscillator frequency on KungFuFlash PCB (8 MHz).
 pub const HSE_HZ: u32 = 8_000_000;
@@ -108,36 +114,9 @@ pub fn configure_system_clocks() {
     }
 }
 
-/// Blocking microsecond delay using SysTick (21 ticks/us).
-///
-/// Returns immediately when `us == 0` and chunks large delays to fit the 24-bit
-/// `SYST_RVR` reload register without silently wrapping.
-#[inline]
-pub fn delay_us(mut us: u32) {
-    while us > 0 {
-        let chunk = if us > MAX_DELAY_US_CHUNK {
-            MAX_DELAY_US_CHUNK
-        } else {
-            us
-        };
-
-        us -= chunk;
-
-        // SysTick counts reload..=0 (reload + 1 ticks), and reload >= 20 so it is never 0.
-        let reload = chunk * SYSTICK_TICKS_PER_US - 1;
-
-        unsafe {
-            write_reg(scs::SYSTICK_LOAD, reload);
-            write_reg(scs::SYSTICK_VAL, 0);
-            while (read_reg(scs::SYSTICK_CTRL) & scs::SYSTICK_CTRL_COUNTFLAG) == 0 {}
-        }
-    }
-}
-
-/// Starts the one-shot SysTick timer for `ms` milliseconds (clamped to `MAX_DELAY_US_CHUNK / 1000`).
-#[inline]
-pub fn timer_start_ms(ms: u32) {
-    let us = ms.saturating_mul(1000).min(MAX_DELAY_US_CHUNK).max(1);
+#[inline(always)]
+fn arm_systick_chunk(us: u32) {
+    // SysTick counts reload..=0 (reload + 1 ticks); caller guarantees `1 <= us <= MAX_DELAY_US_CHUNK`.
     let reload = us * SYSTICK_TICKS_PER_US - 1;
     unsafe {
         write_reg(scs::SYSTICK_LOAD, reload);
@@ -145,10 +124,95 @@ pub fn timer_start_ms(ms: u32) {
     }
 }
 
-/// Returns `true` once the SysTick countdown started by `timer_start_ms` has reached zero.
+/// Blocking microsecond delay using SysTick (21 ticks/us).
+///
+/// Returns immediately when `us == 0` and chunks large delays to fit the 24-bit
+/// `SYST_RVR` reload register without silently wrapping.
 #[inline]
-pub fn timer_elapsed() -> bool {
-    unsafe { (read_reg(scs::SYSTICK_CTRL) & scs::SYSTICK_CTRL_COUNTFLAG) != 0 }
+pub fn delay_us(mut us: u32) {
+    #[cfg(debug_assertions)]
+    debug_assert!(
+        !SYSTICK_IN_USE.load(Ordering::Relaxed),
+        "delay_us called while a clock::Countdown owns SysTick"
+    );
+
+    while us > 0 {
+        let chunk = us.min(MAX_DELAY_US_CHUNK);
+        us -= chunk;
+        arm_systick_chunk(chunk);
+        unsafe {
+            while (read_reg(scs::SYSTICK_CTRL) & scs::SYSTICK_CTRL_COUNTFLAG) == 0 {}
+        }
+    }
+}
+
+/// Scoped, multi-chunk SysTick countdown supporting arbitrary millisecond timeouts (>798 ms).
+///
+/// Owns `SysTick` until [`Self::is_elapsed`] returns `true` or the handle is dropped. In debug
+/// builds, overlapping [`delay_us`] or nested [`Countdown`] usage triggers an assertion.
+pub struct Countdown {
+    remaining_us: u32,
+    done: bool,
+}
+
+impl Countdown {
+    #[inline]
+    pub fn start_ms(ms: u32) -> Self {
+        let total_us = ms.saturating_mul(1000);
+        if total_us == 0 {
+            return Self {
+                remaining_us: 0,
+                done: true,
+            };
+        }
+
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            !SYSTICK_IN_USE.swap(true, Ordering::Acquire),
+            "nested clock::Countdown started while SysTick is already in use"
+        );
+
+        let first = total_us.min(MAX_DELAY_US_CHUNK);
+        arm_systick_chunk(first);
+        Self {
+            remaining_us: total_us - first,
+            done: false,
+        }
+    }
+
+    /// Returns `true` once the full timeout duration has elapsed, automatically re-arming
+    /// `SysTick` across 24-bit reload chunks when `ms > 798`.
+    #[inline]
+    pub fn is_elapsed(&mut self) -> bool {
+        if self.done {
+            return true;
+        }
+        let flag_set = unsafe { (read_reg(scs::SYSTICK_CTRL) & scs::SYSTICK_CTRL_COUNTFLAG) != 0 };
+        if !flag_set {
+            return false;
+        }
+        if self.remaining_us == 0 {
+            self.done = true;
+            #[cfg(debug_assertions)]
+            SYSTICK_IN_USE.store(false, Ordering::Release);
+            true
+        } else {
+            let next = self.remaining_us.min(MAX_DELAY_US_CHUNK);
+            self.remaining_us -= next;
+            arm_systick_chunk(next);
+            false
+        }
+    }
+}
+
+impl Drop for Countdown {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        if !self.done {
+            SYSTICK_IN_USE.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// Blocking millisecond delay.

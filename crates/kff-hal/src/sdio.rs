@@ -8,9 +8,8 @@
 
 use kff_core::fat::{BlockDevice, FatError};
 
-use crate::clock::{delay_us, timer_elapsed, timer_start_ms};
-use crate::gpio;
-use crate::regs::{dsb, gpio as g, modify_reg, rcc, read_reg, sdio as s, write_reg};
+use crate::clock::{delay_us, Countdown};
+use crate::regs::{dsb, gpio as g, modify_reg, modify_reg16, rcc, read_reg, sdio as s, write_reg};
 
 const CT_MMC: u8 = 0x01;
 const CT_SD1: u8 = 0x02;
@@ -68,9 +67,10 @@ impl SdioCard {
             modify_reg(g::GPIOC_BASE + g::OSPEEDR, 0x03FF_0000, 0x02AA_0000);
             modify_reg(g::GPIOD_BASE + g::OSPEEDR, 0b11 << 4, 0b10 << 4);
 
-            // AF12 (SDIO) on PC8..PC12 (AFRH[19:0]) and PD2 (AFRL[11:8])
+            // AF12 (SDIO) on PC8..PC12 (AFRH[19:0]) and PD2 (AFRL[11:8]).
+            // Use upper-halfword modify_reg16 on GPIOC->MODER+2 so ISR-owned PC0..PC7 is never touched.
             modify_reg(g::GPIOC_BASE + g::AFRH, 0x000F_FFFF, 0x000C_CCCC);
-            modify_reg(g::GPIOC_BASE + g::MODER, 0x03FF_0000, 0x02AA_0000);
+            modify_reg16(g::GPIOC_BASE + g::MODER + 2, 0x03FF, 0x02AA);
 
             modify_reg(g::GPIOD_BASE + g::AFRL, 0xF << 8, 0xC << 8);
             modify_reg(g::GPIOD_BASE + g::MODER, 0b11 << 4, 0b10 << 4);
@@ -106,8 +106,8 @@ impl SdioCard {
             modify_reg(rcc::APB2ENR, rcc::APB2ENR_SDIOEN, 0);
             dsb();
 
-            // Return SDIO pins to floating inputs
-            modify_reg(g::GPIOC_BASE + g::MODER, 0x03FF_0000, 0);
+            // Return SDIO pins to floating inputs (upper halfword only on GPIOC->MODER)
+            modify_reg16(g::GPIOC_BASE + g::MODER + 2, 0x03FF, 0);
             modify_reg(g::GPIOC_BASE + g::AFRH, 0x000F_FFFF, 0);
             modify_reg(g::GPIOC_BASE + g::PUPDR, 0x03FF_0000, 0);
 
@@ -174,8 +174,8 @@ impl SdioCard {
 
     fn check_ready(&self, timeout_ms: u32) -> bool {
         let mut resp = [0u32; 4];
-        timer_start_ms(timeout_ms);
-        while !timer_elapsed() {
+        let mut timeout = Countdown::start_ms(timeout_ms);
+        while !timeout.is_elapsed() {
             if self.send_cmd(13, self.rca, RespType::Short, &mut resp) && (resp[0] & 0x0100) != 0 {
                 return true;
             }
@@ -196,9 +196,8 @@ impl SdioCard {
             return Err(FatError::IoError);
         }
 
-        // Wait up to ~1 second (4 x 250 ms) for card power-up ready
-        let mut timeouts = 4u8;
-        timer_start_ms(250);
+        // Wait up to 1 second for card power-up ready (multi-chunk SysTick countdown)
+        let mut timeout = Countdown::start_ms(1000);
 
         if self.send_cmd(8, 0x1AA, RespType::Short, &mut resp) && (resp[0] & 0xFFF) == 0x1AA {
             // SD v2 / SDHC / SDXC
@@ -213,13 +212,9 @@ impl SdioCard {
                     };
                     break;
                 }
-                if timer_elapsed() {
-                    timeouts -= 1;
-                    if timeouts == 0 {
-                        self.deinit();
-                        return Err(FatError::IoError);
-                    }
-                    timer_start_ms(250);
+                if timeout.is_elapsed() {
+                    self.deinit();
+                    return Err(FatError::IoError);
                 }
             }
         } else {
@@ -238,16 +233,13 @@ impl SdioCard {
                 {
                     break;
                 }
-                if timer_elapsed() {
-                    timeouts -= 1;
-                    if timeouts == 0 {
-                        self.deinit();
-                        return Err(FatError::IoError);
-                    }
-                    timer_start_ms(250);
+                if timeout.is_elapsed() {
+                    self.deinit();
+                    return Err(FatError::IoError);
                 }
             }
         }
+        drop(timeout);
 
         // CMD2: All send CID -> enter ident state
         if !self.send_cmd(2, 0, RespType::Long, &mut resp) {
@@ -372,7 +364,6 @@ impl BlockDevice for SdioCard {
         if !self.initialized {
             return Err(FatError::IoError);
         }
-        gpio::led_toggle();
 
         let card_addr = if (self.card_type & CT_BLOCK) != 0 {
             lba
@@ -383,15 +374,12 @@ impl BlockDevice for SdioCard {
         for _retry in 0..10 {
             if !self.check_ready(500) {
                 self.last_sta = unsafe { read_reg(s::STA) } | 0x8000_0000;
-                gpio::led_on();
                 return Err(FatError::IoError);
             }
             if self.read_single_block_once(card_addr, buf) {
-                gpio::led_on();
                 return Ok(());
             }
         }
-        gpio::led_on();
         Err(FatError::IoError)
     }
 }

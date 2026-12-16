@@ -11,25 +11,20 @@ use kff_core::bus::{
 use kff_core::memory_map::SRAM1_BASE;
 
 use crate::clock::delay_us;
-use crate::gpio;
+use crate::gpio::{self, pins};
 use crate::regs::{
     disable_irq, dsb, enable_irq, exti, gpio as g, irq, isb, modify_reg, rcc, read_primask,
     read_reg, scs, syscfg, tim1, write_reg, write_reg16, write_reg8,
 };
 
-const PC13_LED_ON: u32 = 1 << (13 + 16);
-const PC13_LED_OFF: u32 = 1 << 13;
-const PC14_GAME_HIGH: u32 = 1 << 14;
-const PC14_GAME_LOW: u32 = 1 << (14 + 16);
-const PC15_EXROM_HIGH: u32 = 1 << 15;
-const PC15_EXROM_LOW: u32 = 1 << (15 + 16);
-
-const PA15_RESET_ASSERT: u32 = 1 << 15;
-const PA15_RESET_RELEASE: u32 = 1 << (15 + 16);
-
-/// Configures `TIM1` on `PA8` (AF1) to track `PHI2`, plus `EXTI4` on `PA4` for the Menu button.
+/// Configures `TIM1` on `PA8` (AF1) to track `PHI2`, applies `initial_ctrl`, installs
+/// `initial_handler` before unmasking `TIM1_CC_IRQn`, and configures `EXTI4` on `PA4`.
+///
 /// Call after `clock::configure_system_clocks()` and `gpio::init_safe_pins()`.
-pub fn init_interface() {
+pub fn init_interface(
+    initial_handler: unsafe extern "C" fn(),
+    initial_ctrl: CartControlUpdate,
+) {
     unsafe {
         // --- TIM1 on PA8 (AF1 = TIM1_CH1); read-back per STM32F405 Errata 2.1.13 ---
         modify_reg(rcc::APB2ENR, 0, rcc::APB2ENR_TIM1EN);
@@ -56,6 +51,10 @@ pub fn init_interface() {
         write_reg(tim1::CCR4, 0xFFFF);
         write_reg(tim1::CCMR2, tim1::CCMR2_OC3M_ACTIVE);
         write_reg(tim1::DIER, 0);
+
+        // Apply initial cartridge mode and install bus ISR vector before unmasking NVIC IRQ.
+        set_cart_control(initial_ctrl);
+        install_bus_handler(initial_handler);
 
         // TIM1_CC_IRQn at highest priority (0)
         irq::set_priority(irq::TIM1_CC_IRQN, 0);
@@ -130,15 +129,15 @@ pub fn install_bus_handler(handler: unsafe extern "C" fn()) {
 #[inline(always)]
 pub fn set_cart_control(update: CartControlUpdate) {
     let mode_bits = match update.mode {
-        CartMode::None => PC15_EXROM_HIGH | PC14_GAME_HIGH,
-        CartMode::Mode8k => PC15_EXROM_LOW | PC14_GAME_HIGH,
-        CartMode::Mode16k => PC15_EXROM_LOW | PC14_GAME_LOW,
-        CartMode::Ultimax => PC15_EXROM_HIGH | PC14_GAME_LOW,
+        CartMode::None => pins::PC15_EXROM_HIGH | pins::PC14_GAME_HIGH,
+        CartMode::Mode8k => pins::PC15_EXROM_LOW | pins::PC14_GAME_HIGH,
+        CartMode::Mode16k => pins::PC15_EXROM_LOW | pins::PC14_GAME_LOW,
+        CartMode::Ultimax => pins::PC15_EXROM_HIGH | pins::PC14_GAME_LOW,
     };
     let led_bit = if update.led_on {
-        PC13_LED_ON
+        pins::PC13_LED_ON
     } else {
-        PC13_LED_OFF
+        pins::PC13_LED_OFF
     };
     unsafe {
         write_reg(g::GPIOC_BASE + g::BSRR, mode_bits | led_bit);
@@ -173,10 +172,10 @@ pub unsafe fn data_bus_input() {
 pub fn set_reset(asserted: bool) {
     unsafe {
         if asserted {
-            write_reg(g::GPIOA_BASE + g::BSRR, PA15_RESET_ASSERT);
+            write_reg(g::GPIOA_BASE + g::BSRR, pins::PA15_RESET_ASSERT);
             delay_us(200);
         } else {
-            write_reg(g::GPIOA_BASE + g::BSRR, PA15_RESET_RELEASE);
+            write_reg(g::GPIOA_BASE + g::BSRR, pins::PA15_RESET_RELEASE);
         }
     }
 }
@@ -259,7 +258,7 @@ pub fn enable_bus_and_release_reset(phi2_offset: i8) -> VideoStandard {
         write_reg(tim1::DIER, tim1::DIER_CC3IE);
 
         // Release C64 /RESET synchronously with bus handler start
-        write_reg(g::GPIOA_BASE + g::BSRR, PA15_RESET_RELEASE);
+        write_reg(g::GPIOA_BASE + g::BSRR, pins::PA15_RESET_RELEASE);
         enable_irq();
     }
     std

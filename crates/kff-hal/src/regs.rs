@@ -23,6 +23,15 @@ pub unsafe fn write_reg(addr: u32, val: u32) {
     write_volatile(addr as *mut u32, val);
 }
 
+/// Performs a volatile 16-bit MMIO read from `addr`.
+///
+/// # Safety
+/// `addr` must be a valid, 2-byte aligned MMIO or memory address accessible in the current state.
+#[inline(always)]
+pub unsafe fn read_reg16(addr: u32) -> u16 {
+    read_volatile(addr as *const u16)
+}
+
 /// Performs a volatile 16-bit MMIO write to `addr`.
 ///
 /// # Safety
@@ -30,6 +39,20 @@ pub unsafe fn write_reg(addr: u32, val: u32) {
 #[inline(always)]
 pub unsafe fn write_reg16(addr: u32, val: u16) {
     write_volatile(addr as *mut u16, val);
+}
+
+/// Performs a non-atomic read-modify-write on a 16-bit MMIO halfword at `addr`.
+///
+/// Use on the upper halfword (`+ 2`) of registers whose lower halfword (`+ 0`) is owned
+/// by an unmasked interrupt handler (e.g., `GPIOC->MODER` `PC8..PC15` vs ISR `PC0..PC7`).
+///
+/// # Safety
+/// `addr` must be a valid, 2-byte aligned read/write MMIO halfword and must not be concurrently
+/// modified by an unmasked interrupt handler.
+#[inline(always)]
+pub unsafe fn modify_reg16(addr: u32, clear_mask: u16, set_mask: u16) {
+    let cur = read_reg16(addr);
+    write_reg16(addr, (cur & !clear_mask) | set_mask);
 }
 
 /// Performs a volatile 8-bit MMIO write to `addr`.
