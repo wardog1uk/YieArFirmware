@@ -42,7 +42,7 @@ static uint8_t msg_buf[MAX_BANNER_LEN];
 static uint8_t status_buf[STATUS_PACKET_SIZE];
 static uint8_t upd_name_buf[FW_NAME_SIZE];
 
-static uint8_t petscii_to_scr(uint8_t c)
+uint8_t __fastcall__ c64_petscii_to_scr(uint8_t c)
 {
     /* Convert cc65 -t c64 PETSCII string literal byte to C64 mixed-case screen code */
     if (c >= 0xC1 && c <= 0xDA) {
@@ -51,6 +51,7 @@ static uint8_t petscii_to_scr(uint8_t c)
     if (c >= 0x41 && c <= 0x5A) {
         return (uint8_t)(c - 0x40); /* Lowercase a..z -> 0x01..0x1A */
     }
+    if (c == 0x40) return 0x00;
     if (c == 0x5B) return 0x1B;
     if (c == 0x5D) return 0x1D;
     if (c == 0xA4) return 0x64;
@@ -72,7 +73,7 @@ static void put_str_at(uint8_t row, uint8_t col, const char *s, uint8_t color, u
 {
     uint16_t pos = row_offsets[row] + col;
     while (*s) {
-        uint8_t sc = petscii_to_scr((uint8_t)*s++);
+        uint8_t sc = c64_petscii_to_scr((uint8_t)*s++);
         if (rev) {
             sc |= 0x80;
         }
@@ -249,7 +250,7 @@ static void put_hex16(uint8_t row, uint8_t col, uint16_t v, uint8_t color)
     put_str_at(row, col, tmp, color, 0);
 }
 
-static void handle_status_screen(void)
+static uint8_t handle_status_screen(void)
 {
     uint8_t i;
     uint8_t key;
@@ -313,11 +314,9 @@ static void handle_status_screen(void)
                 while (kff_wait_cmd(REPLY_PING) != CMD_STATUS) {}
                 break;
             } else if (key == 'r' || key == 'R') {
-                kff_write_reply(REPLY_RESET);
-                for (;;) {}
+                return REPLY_RESET;
             } else if (key == 'b' || key == 'B' || key == KEY_STOP) {
-                kff_write_reply(REPLY_CANCEL);
-                return;
+                return REPLY_CANCEL;
             }
         }
     }
@@ -429,31 +428,25 @@ void main(void)
         if (cmd == CMD_MESSAGE) {
             show_banner(0);
             last_reply = REPLY_OK;
-            kff_write_reply(last_reply);
         } else if (cmd == CMD_WARNING) {
             show_banner(1);
             last_reply = REPLY_OK;
-            kff_write_reply(last_reply);
         } else if (cmd == CMD_DIR_PAGE) {
             last_reply = handle_dir_page();
-            kff_write_reply(last_reply);
-            if (last_reply == REPLY_RESET) {
-                for (;;) {}
-            }
         } else if (cmd == CMD_UPD_CONFIRM) {
             last_reply = show_upd_confirm();
-            kff_write_reply(last_reply);
         } else if (cmd == CMD_UPD_FLASHING) {
             show_upd_flashing();
-            last_reply = REPLY_OK;
-            kff_write_reply(last_reply);
+            kff_write_reply(REPLY_OK);
             for (;;) {} /* Park cleanly while STM32 erases/flashes and resets */
         } else if (cmd == CMD_STATUS) {
-            handle_status_screen();
-            last_reply = REPLY_CANCEL;
+            last_reply = handle_status_screen();
         } else {
             last_reply = REPLY_OK;
-            kff_write_reply(last_reply);
+        }
+        kff_write_reply(last_reply);
+        if (last_reply == REPLY_RESET) {
+            for (;;) {}
         }
     }
 }

@@ -16,5 +16,6 @@ uint8_t __fastcall__ kff_read_byte(void);
 void __fastcall__ kff_write_byte(uint8_t byte);
 uint8_t __fastcall__ c64_getin(void);
 void __fastcall__ c64_chrout(uint8_t ch);
+uint8_t __fastcall__ c64_petscii_to_scr(uint8_t c);
 
 #endif

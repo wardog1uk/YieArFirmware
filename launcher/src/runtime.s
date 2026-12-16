@@ -6,6 +6,10 @@
 .export decsp2, ldax0sp, ldaxysp, ldaxi, ldptr10sp, ldptr1ysp, stax0sp, staxysp
 .export addysp, addeq0sp, addeqysp, incax1, incax2, incax3, incaxy, decaxy, aslax1, shrax4, staspidx, subeq0sp
 .export _c64_getin, _c64_chrout
+.export init_c_runtime
+.import __RAM_START__, __RAM_SIZE__
+.import __BSS_RUN__, __BSS_SIZE__
+.import __DATA_LOAD__, __DATA_RUN__, __DATA_SIZE__
 
 BSOUT        = $FFD2
 GETIN        = $FFE4
@@ -307,3 +311,66 @@ _c64_getin:
 ; void __fastcall__ c64_chrout(uint8_t ch);
 _c64_chrout:
         jmp BSOUT
+
+; --- Shared C Runtime Startup (called by both crt0.s and crt0_prg.s) ---
+; Zeroes BSS, copies initialized DATA from load address to RAM, and sets C stack pointer `sp`.
+init_c_runtime:
+        lda #<__BSS_RUN__
+        sta ptr1
+        lda #>__BSS_RUN__
+        sta ptr1 + 1
+        ldy #$00
+        lda #$00
+        ldx #>__BSS_SIZE__
+        beq @zb_rem
+@zb_page:
+        sta (ptr1), y
+        iny
+        bne @zb_page
+        inc ptr1 + 1
+        dex
+        bne @zb_page
+@zb_rem:
+        ldx #<__BSS_SIZE__
+        beq @zb_done
+@zb_tail:
+        sta (ptr1), y
+        iny
+        dex
+        bne @zb_tail
+@zb_done:
+        lda #<__DATA_LOAD__
+        sta ptr1
+        lda #>__DATA_LOAD__
+        sta ptr1 + 1
+        lda #<__DATA_RUN__
+        sta ptr2
+        lda #>__DATA_RUN__
+        sta ptr2 + 1
+        ldy #$00
+        ldx #>__DATA_SIZE__
+        beq @cd_rem
+@cd_page:
+        lda (ptr1), y
+        sta (ptr2), y
+        iny
+        bne @cd_page
+        inc ptr1 + 1
+        inc ptr2 + 1
+        dex
+        bne @cd_page
+@cd_rem:
+        ldx #<__DATA_SIZE__
+        beq @cd_done
+@cd_tail:
+        lda (ptr1), y
+        sta (ptr2), y
+        iny
+        dex
+        bne @cd_tail
+@cd_done:
+        lda #<(__RAM_START__ + __RAM_SIZE__)
+        sta sp
+        lda #>(__RAM_START__ + __RAM_SIZE__)
+        sta sp + 1
+        rts

@@ -14,6 +14,9 @@ extern void prg_soft_reset(void);
 
 #define KERNAL_PALNTS (*(volatile uint8_t *)0x02A6)
 #define VIC_RASTER (*(volatile uint8_t *)0xD012)
+#define VIC_BORDER (*(volatile uint8_t *)0xD020)
+#define SCREEN_RAM ((volatile uint8_t *)0x0400)
+#define COLOR_RAM ((volatile uint8_t *)0xD800)
 
 #define TX_BUF_SIZE 660
 #define RX_BUF_SIZE 8
@@ -179,27 +182,7 @@ static uint8_t cur_has_more;
 
 static uint16_t ping_count;
 static uint8_t last_echo;
-
-static uint8_t petscii_to_scr(uint8_t c)
-{
-    if (c >= 0xC1 && c <= 0xDA)
-    {
-        return (uint8_t)(c - 0x80);
-    }
-    if (c >= 0x41 && c <= 0x5A)
-    {
-        return (uint8_t)(c - 0x40);
-    }
-    if (c == 0x40)
-        return 0x00;
-    if (c == 0x5B)
-        return 0x1B;
-    if (c == 0x5D)
-        return 0x1D;
-    if (c == 0xA4)
-        return 0x64;
-    return c;
-}
+static uint8_t mock_last_reply;
 
 static void tx_reset(void)
 {
@@ -254,7 +237,7 @@ static void queue_banner(uint8_t cmd_code, uint8_t next_state, const char *msg)
     p = msg;
     while (len > 0)
     {
-        tx_put(petscii_to_scr((uint8_t)*p++));
+        tx_put(c64_petscii_to_scr((uint8_t)*p++));
         len--;
     }
 
@@ -281,7 +264,7 @@ static void queue_upd_confirm(uint8_t target_idx)
     {
         if (i < len)
         {
-            tx_put(petscii_to_scr((uint8_t)name[i]));
+            tx_put(c64_petscii_to_scr((uint8_t)name[i]));
         }
         else
         {
@@ -320,7 +303,7 @@ static void emit_dir_row(const char *name, const char *badge)
     {
         if (*p)
         {
-            tx_put(petscii_to_scr((uint8_t)*p++));
+            tx_put(c64_petscii_to_scr((uint8_t)*p++));
         }
         else
         {
@@ -328,9 +311,9 @@ static void emit_dir_row(const char *name, const char *badge)
         }
     }
     tx_put(0x20);
-    tx_put(petscii_to_scr((uint8_t)badge[0]));
-    tx_put(petscii_to_scr((uint8_t)badge[1]));
-    tx_put(petscii_to_scr((uint8_t)badge[2]));
+    tx_put(c64_petscii_to_scr((uint8_t)badge[0]));
+    tx_put(c64_petscii_to_scr((uint8_t)badge[1]));
+    tx_put(c64_petscii_to_scr((uint8_t)badge[2]));
 }
 
 static void emit_path_display(void)
@@ -338,7 +321,7 @@ static void emit_path_display(void)
     uint8_t out_len = 0;
     uint8_t d;
 
-    tx_put(petscii_to_scr('/'));
+    tx_put(c64_petscii_to_scr('/'));
     out_len++;
 
     for (d = 1; d <= dir_depth; ++d)
@@ -359,10 +342,10 @@ static void emit_path_display(void)
         p = seg;
         while (*p)
         {
-            tx_put(petscii_to_scr((uint8_t)*p++));
+            tx_put(c64_petscii_to_scr((uint8_t)*p++));
             out_len++;
         }
-        tx_put(petscii_to_scr('/'));
+        tx_put(c64_petscii_to_scr('/'));
         out_len++;
     }
 
@@ -571,12 +554,40 @@ static void mock_ensure_init(void)
         last_echo = 0;
         mock_state = STATE_BOOT_SYNC;
         mock_cmd = CMD_SYNC;
+        mock_last_reply = CMD_NONE;
         tx_reset();
         rx_pos = 0;
     }
 }
 
-/* --- Public KFF Mailbox API (matches types.h) --- */
+static void sync_err_put_hex(uint8_t col, uint8_t val)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    SCREEN_RAM[col] = c64_petscii_to_scr((uint8_t)hex[val >> 4]);
+    COLOR_RAM[col] = 1;
+    SCREEN_RAM[col + 1] = c64_petscii_to_scr((uint8_t)hex[val & 0x0F]);
+    COLOR_RAM[col + 1] = 1;
+}
+
+static void sync_err_halt(uint8_t expected, uint8_t actual)
+{
+    static const char prefix[] = "SYNC ERR: EXP $   GOT $  ";
+    uint8_t i;
+
+    VIC_BORDER = 2; /* Red border signals Mailbox handshake contract violation */
+    for (i = 0; prefix[i] != '\0'; ++i)
+    {
+        SCREEN_RAM[i] = c64_petscii_to_scr((uint8_t)prefix[i]);
+        COLOR_RAM[i] = 2;
+    }
+    sync_err_put_hex(15, expected);
+    sync_err_put_hex(23, actual);
+    for (;;)
+    {
+    }
+}
+
+/* --- Public KFF Mailbox interface (matches types.h) --- */
 
 uint8_t __fastcall__ kff_read_id(void)
 {
@@ -593,8 +604,11 @@ uint8_t __fastcall__ kff_ram_test(uint8_t val)
 
 uint8_t __fastcall__ kff_wait_cmd(uint8_t prev_reply)
 {
-    (void)prev_reply;
     mock_ensure_init();
+    if (prev_reply != mock_last_reply)
+    {
+        sync_err_halt(mock_last_reply, prev_reply);
+    }
     return mock_cmd;
 }
 
@@ -625,6 +639,7 @@ void __fastcall__ kff_write_reply(uint8_t reply)
     uint8_t rx0 = rx_buf[0];
 
     mock_ensure_init();
+    mock_last_reply = reply;
     rx_pos = 0;
 
     if (mock_state == STATE_BOOT_SYNC)
