@@ -11,13 +11,17 @@ use kff_core::memory_map::{
     CCMRAM_CRT_SIZE, CCMRAM_SIZE, FIRMWARE_SIZE, LAUNCHER_SIZE, MIN_STACK_SIZE, SRAM1_DAT_SIZE,
     SRAM2_SIZE, UPD_SIZE,
 };
+use kff_core::protocol::FW_VERSION_SHORT;
 use kff_core::upd::{validate_upd, UpdInfo};
 use ui::{display_path, format_bytes, format_duration, format_num, BarTone, Style};
 
 const TARGET_TRIPLE: &str = "thumbv7em-none-eabihf";
-const UPD_OUTPUT_NAME: &str = "YieArFirmware_v0.1.upd";
 const FW_BIN_OUTPUT_NAME: &str = "yiearfirmware_fw.bin";
 const PRG_OUTPUT_NAME: &str = "yiearfirmware_launcher.prg";
+
+fn upd_output_name() -> String {
+    format!("YieArFirmware_v{FW_VERSION_SHORT}.upd")
+}
 
 struct BuildArtifact {
     label: &'static str,
@@ -219,7 +223,7 @@ fn package_upd(
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("Failed creating {}: {e}", out_dir.display()))?;
     let fw_bin_path = out_dir.join(FW_BIN_OUTPUT_NAME);
-    let upd_path = out_dir.join(UPD_OUTPUT_NAME);
+    let upd_path = out_dir.join(upd_output_name());
     fs::write(&fw_bin_path, &fw.padded_48k)
         .map_err(|e| format!("Failed writing {}: {e}", fw_bin_path.display()))?;
     fs::write(&upd_path, &upd)

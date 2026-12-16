@@ -15,6 +15,47 @@ use crate::petscii::ascii_to_screen_code;
 /// Fixed KFF / Yie Ar Firmware presence ID at `$DE09`.
 pub const KFF_ID_VALUE: u8 = 0x2A;
 
+const fn parse_u8(s: &str) -> u8 {
+    let bytes = s.as_bytes();
+    assert!(!bytes.is_empty(), "version component must not be empty");
+    let mut val: u16 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        assert!(b >= b'0' && b <= b'9', "version component must be numeric");
+        val = val * 10 + (b - b'0') as u16;
+        assert!(val <= u8::MAX as u16, "version component overflows u8");
+        i += 1;
+    }
+    val as u8
+}
+
+/// Firmware version components derived from workspace `Cargo.toml` (`[workspace.package].version`).
+pub const FW_VERSION_MAJOR: u8 = parse_u8(env!("CARGO_PKG_VERSION_MAJOR"));
+pub const FW_VERSION_MINOR: u8 = parse_u8(env!("CARGO_PKG_VERSION_MINOR"));
+pub const FW_VERSION_PATCH: u8 = parse_u8(env!("CARGO_PKG_VERSION_PATCH"));
+
+/// Packed nibble version byte sent in `StatusPacket` (high nibble = major, low nibble = minor).
+pub const FW_VERSION_BYTE: u8 = {
+    assert!(
+        FW_VERSION_MAJOR <= 0x0F && FW_VERSION_MINOR <= 0x0F,
+        "major/minor version must fit in 4 bits (0..=15)"
+    );
+    (FW_VERSION_MAJOR << 4) | FW_VERSION_MINOR
+};
+
+/// Concise display/filename version string (`"0.2"` when patch is 0 and no prerelease, else full semver).
+pub const FW_VERSION_SHORT: &str =
+    if FW_VERSION_PATCH == 0 && env!("CARGO_PKG_VERSION_PRE").is_empty() {
+        concat!(
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            ".",
+            env!("CARGO_PKG_VERSION_MINOR")
+        )
+    } else {
+        env!("CARGO_PKG_VERSION")
+    };
+
 /// Warm-boot RAM signature stored at start of `SRAM2_SCRATCH` across `NVIC_SystemReset()`
 /// to force entry into the launcher menu (e.g., when the physical Menu button is pressed).
 pub const MENU_RAM_SIGNATURE: [u8; 12] = *b"YieAr:Menu!\0";
@@ -194,10 +235,25 @@ mod tests {
             phi2_offset: -4,
             ping_count: 42,
             last_echo: 0xA5,
-            fw_version: 0x02,
+            fw_version: FW_VERSION_BYTE,
         };
         let bytes = pkt.to_bytes();
         assert_eq!(StatusPacket::from_bytes(bytes), pkt);
+    }
+
+    #[test]
+    fn workspace_version_constants_are_consistent() {
+        assert_eq!(FW_VERSION_BYTE, (FW_VERSION_MAJOR << 4) | FW_VERSION_MINOR);
+        let expected_full = env!("CARGO_PKG_VERSION");
+        if FW_VERSION_PATCH == 0 && env!("CARGO_PKG_VERSION_PRE").is_empty() {
+            assert!(expected_full.starts_with(FW_VERSION_SHORT));
+            assert_eq!(
+                &expected_full[FW_VERSION_SHORT.len()..],
+                ".0"
+            );
+        } else {
+            assert_eq!(FW_VERSION_SHORT, expected_full);
+        }
     }
 
     #[test]

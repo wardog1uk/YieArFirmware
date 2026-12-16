@@ -12,7 +12,7 @@ use kff_core::memory_map::UPD_SIZE;
 use kff_core::petscii::ascii_to_screen_code;
 use kff_core::protocol::{
     cmd, dir_flags, dir_page_window, format_dir_row, format_parent_row, format_screen_padded,
-    reply, StatusPacket, PAGE_ENTRIES, PATH_DISPLAY_WIDTH,
+    reply, StatusPacket, FW_VERSION_BYTE, PAGE_ENTRIES, PATH_DISPLAY_WIDTH,
 };
 use kff_core::upd::{validate_upd_ptr, UpdError, FW_NAME_SIZE};
 use kff_hal::{c64_bus, clock, flash, gpio, regs, sdio::SdioCard};
@@ -150,7 +150,7 @@ fn handle_status_screen(menu: &KffMenuState, dat: *mut u8, is_ntsc: bool, phi2_o
             phi2_offset,
             ping_count,
             last_echo,
-            fw_version: 0x02,
+            fw_version: FW_VERSION_BYTE,
         };
         menu.set_write_ptr(0);
         unsafe { menu.stm_write_fifo(dat, &pkt.to_bytes()) };

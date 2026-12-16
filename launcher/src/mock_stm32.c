@@ -9,6 +9,7 @@
  */
 
 #include "types.h"
+#include "version.h"
 
 extern void prg_soft_reset(void);
 
@@ -88,7 +89,7 @@ static const MockEntry root_entries[] = {
     {"GAMES", KIND_DIR, DIR_GAMES},
     {"DEMOS", KIND_DIR, DIR_DEMOS},
     {"EMPTY", KIND_DIR, DIR_EMPTY},
-    {"YieArFirmware_v0.2.upd", KIND_UPD_OK, 0},
+    {"YieArFirmware_v" FW_VERSION_STR ".upd", KIND_UPD_OK, 0},
     {"KungFuFlash_v1.50.upd", KIND_UPD_OK, 1},
     {"Yie_Ar_Kung-Fu.prg", KIND_PRG, 0},
     {"Final_Cartridge_III.crt", KIND_CRT, 0},
@@ -106,7 +107,7 @@ static const MockEntry root_entries[] = {
     {"CHANGELOG.txt", KIND_TXT, 0}};
 
 static const MockEntry firmware_entries[] = {
-    {"YieArFirmware_v0.2.upd", KIND_UPD_OK, 0},
+    {"YieArFirmware_v" FW_VERSION_STR ".upd", KIND_UPD_OK, 0},
     {"KungFuFlash_v1.50.upd", KIND_UPD_OK, 1},
     {"KFF_v1.1_PALOnly.upd", KIND_UPD_PAL_ONLY, 2},
     {"BadSize_Corrupt.upd", KIND_UPD_BAD_SIZE, 0},
@@ -305,7 +306,7 @@ static void queue_status_packet(void)
     tx_put((uint8_t)(ping_count & 0xFF));
     tx_put((uint8_t)(ping_count >> 8));
     tx_put(last_echo);
-    tx_put(0x02); /* fw_version v0.2 */
+    tx_put(FW_VERSION_BYTE);
 
     mock_state = STATE_STATUS;
     mock_cmd = CMD_STATUS;
