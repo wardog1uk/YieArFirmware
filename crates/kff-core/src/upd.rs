@@ -11,6 +11,7 @@ use crate::memory_map::{
     UPD_SIZE,
 };
 use crate::petscii::convert_to_ascii;
+use crate::shared_buffer::ByteSource;
 
 /// Length of the PETSCII firmware name field at offset `0xC000`.
 pub const FW_NAME_SIZE: usize = 20;
@@ -44,40 +45,19 @@ impl UpdInfo {
     }
 }
 
-/// Validates a complete 64 KB `.upd` image in RAM before any Flash erase occurs.
-pub fn validate_upd(image: &[u8], is_ntsc: bool) -> Result<UpdInfo, UpdError> {
-    if image.len() != UPD_SIZE {
-        return Err(UpdError::InvalidLength(image.len()));
-    }
-    let mut arm_vec = [0u8; 8];
-    arm_vec.copy_from_slice(&image[0..8]);
-    let mut marker = [0u8; FW_NAME_SIZE];
-    marker.copy_from_slice(&image[FIRMWARE_SIZE..FIRMWARE_SIZE + FW_NAME_SIZE]);
-    let c64_vec = [image[0xFFFC], image[0xFFFD]];
-    validate_upd_fields(&arm_vec, &marker, &c64_vec, is_ntsc)
-}
-
-/// Validates a 64 KB `.upd` image directly from a raw pointer (using volatile reads,
-/// avoiding creating slice references to interrupt-shared `DAT_BUFFER`).
-///
-/// # Safety
-/// If `len == UPD_SIZE`, `ptr` must be valid for reads of 65,536 bytes.
-pub unsafe fn validate_upd_ptr(ptr: *const u8, len: usize, is_ntsc: bool) -> Result<UpdInfo, UpdError> {
+/// Validates a complete 64 KB `.upd` image from any [`ByteSource`] (`&[u8]`, `&SharedBuffer<N>`,
+/// or `SharedPrefix`) before any Flash erase occurs.
+pub fn validate_upd<S: ByteSource>(image: S, is_ntsc: bool) -> Result<UpdInfo, UpdError> {
+    let len = image.byte_len();
     if len != UPD_SIZE {
         return Err(UpdError::InvalidLength(len));
     }
     let mut arm_vec = [0u8; 8];
-    for (i, slot) in arm_vec.iter_mut().enumerate() {
-        *slot = core::ptr::read_volatile(ptr.add(i));
-    }
+    image.read_chunk(0, &mut arm_vec);
     let mut marker = [0u8; FW_NAME_SIZE];
-    for (i, slot) in marker.iter_mut().enumerate() {
-        *slot = core::ptr::read_volatile(ptr.add(FIRMWARE_SIZE + i));
-    }
-    let c64_vec = [
-        core::ptr::read_volatile(ptr.add(0xFFFC)),
-        core::ptr::read_volatile(ptr.add(0xFFFD)),
-    ];
+    image.read_chunk(FIRMWARE_SIZE, &mut marker);
+    let mut c64_vec = [0u8; 2];
+    image.read_chunk(0xFFFC, &mut c64_vec);
     validate_upd_fields(&arm_vec, &marker, &c64_vec, is_ntsc)
 }
 

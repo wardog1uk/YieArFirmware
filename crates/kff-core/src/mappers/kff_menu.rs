@@ -1,23 +1,24 @@
 //! Pure, host-testable KungFuFlash/YieArFirmware Launcher & Mailbox cartridge mapper.
 //!
-//! Uses `AtomicU8` / `AtomicU16` interior mutability for the mailbox RAM and FIFO pointers,
-//! and raw-pointer volatile byte accesses for the 64 KB `dat_buffer`, so thread-mode firmware
-//! code and the priority-0 `TIM1_CC` bus ISR can share `&KffMenuState` without overlapping
-//! `&mut` references or torn 16-bit pointer updates.
+//! Uses `AtomicU8` / `AtomicU16` interior mutability for the Mailbox RAM and FIFO pointers,
+//! and [`DatBuffer`] (`SharedBuffer<65536>`) volatile byte accesses for the 64 KB `dat_buffer`,
+//! so thread-mode firmware code and the priority-0 `TIM1_CC` bus ISR share `&KffMenuState` and
+//! `&DatBuffer` with zero `unsafe` at call sites and zero bounds checks in the bus ISR.
 //!
 //! Serves:
 //! - `/ROML` or `/ROMH` low: 16 KB Launcher ROM (`launcher_rom[addr & 0x3FFF]`)
 //! - `/IO1` (`$DE00..$DEFF`): `$DE00` auto-incrementing FIFO into `dat_buffer`,
 //!   `$DE02` cartridge mode switch, `$DE04..$DE07` atomic 16-bit FIFO pointers,
-//!   read-only `$DE09` cartridge ID, and mailbox RAM (`kff_ram`).
+//!   read-only `$DE09` cartridge ID, and Mailbox RAM (`kff_ram`).
 
 use core::sync::atomic::{compiler_fence, AtomicU16, AtomicU8, Ordering};
 
 use crate::bus::{ctrl, CartControlUpdate, CartMode};
 use crate::memory_map::LAUNCHER_SIZE;
 use crate::protocol::{cmd, reg, KFF_ID_VALUE};
+use crate::shared_buffer::DatBuffer;
 
-/// Interrupt-safe stateful mailbox backing the C64 launcher over `$DE00..$DEFF`.
+/// Interrupt-safe stateful Mailbox backing the C64 Launcher over `$DE00..$DEFF`.
 pub struct KffMenuState {
     kff_ram: [AtomicU8; 256],
     read_ptr: AtomicU16,
@@ -41,7 +42,7 @@ impl KffMenuState {
         }
     }
 
-    /// Initializes the mailbox registers for launcher startup (`KFF_ID = 0x2A`, `CMD_NONE`).
+    /// Initializes the Mailbox registers for Launcher startup (`KFF_ID = 0x2A`, `CMD_NONE`).
     pub fn init(&self) {
         for slot in &self.kff_ram {
             slot.store(0, Ordering::Relaxed);
@@ -95,26 +96,20 @@ impl KffMenuState {
     }
 
     /// STM32 side: queues outgoing bytes into the 64 KB `dat_buffer` starting at `write_ptr`.
-    ///
-    /// # Safety
-    /// `dat_buf` must point to a valid 65,536-byte buffer (`SRAM1_DAT_SIZE`).
-    pub unsafe fn stm_write_fifo(&self, dat_buf: *mut u8, data: &[u8]) {
+    pub fn stm_write_fifo(&self, dat: &DatBuffer, data: &[u8]) {
         let mut ptr = self.write_ptr();
         for &b in data {
-            core::ptr::write_volatile(dat_buf.add(ptr as usize), b);
+            dat.write_u16(ptr, b);
             ptr = ptr.wrapping_add(1);
         }
         self.set_write_ptr(ptr);
     }
 
     /// STM32 side: reads incoming bytes written by C64 from the 64 KB `dat_buffer` starting at `read_ptr`.
-    ///
-    /// # Safety
-    /// `dat_buf` must point to a valid 65,536-byte buffer (`SRAM1_DAT_SIZE`).
-    pub unsafe fn stm_read_fifo(&self, dat_buf: *const u8, out: &mut [u8]) {
+    pub fn stm_read_fifo(&self, dat: &DatBuffer, out: &mut [u8]) {
         let mut ptr = self.read_ptr();
         for slot in out.iter_mut() {
-            *slot = core::ptr::read_volatile(dat_buf.add(ptr as usize));
+            *slot = dat.read_u16(ptr);
             ptr = ptr.wrapping_add(1);
         }
         self.set_read_ptr(ptr);
@@ -123,16 +118,13 @@ impl KffMenuState {
     /// Fast C64 bus read callback returning `(byte, advance_read_fifo)` without modifying
     /// `read_ptr` yet, allowing the bus ISR to drive `D0..D7` immediately and call
     /// [`Self::advance_read_ptr`] during the `phi2_low` hold window.
-    ///
-    /// # Safety
-    /// `dat_buf` must point to a valid 65,536-byte buffer (`SRAM1_DAT_SIZE`).
     #[inline(always)]
-    pub unsafe fn on_read_fast(
+    pub fn on_read_fast(
         &self,
         control: u32,
         addr: u16,
         launcher_rom: &[u8; LAUNCHER_SIZE],
-        dat_buf: *const u8,
+        dat: &DatBuffer,
     ) -> Option<(u8, bool)> {
         if (control & (ctrl::ROML | ctrl::ROMH)) != (ctrl::ROML | ctrl::ROMH) {
             return Some((launcher_rom[(addr & 0x3FFF) as usize], false));
@@ -142,7 +134,7 @@ impl KffMenuState {
             let reg_off = (addr & 0xFF) as u8;
             if reg_off == reg::DATA {
                 let ptr = self.read_ptr();
-                return Some((core::ptr::read_volatile(dat_buf.add(ptr as usize)), true));
+                return Some((dat.read_u16(ptr), true));
             }
             let byte = if !(reg::READ_PTR_LO..=reg::WRITE_PTR_HI).contains(&reg_off) {
                 self.kff_ram[reg_off as usize].load(Ordering::Relaxed)
@@ -168,18 +160,15 @@ impl KffMenuState {
     }
 
     /// C64 bus read cycle callback. Returns `Some(byte)` when the cartridge drives the data bus.
-    ///
-    /// # Safety
-    /// `dat_buf` must point to a valid 65,536-byte buffer (`SRAM1_DAT_SIZE`).
     #[inline(always)]
-    pub unsafe fn on_read(
+    pub fn on_read(
         &self,
         control: u32,
         addr: u16,
         launcher_rom: &[u8; LAUNCHER_SIZE],
-        dat_buf: *const u8,
+        dat: &DatBuffer,
     ) -> Option<u8> {
-        let (byte, advance) = self.on_read_fast(control, addr, launcher_rom, dat_buf)?;
+        let (byte, advance) = self.on_read_fast(control, addr, launcher_rom, dat)?;
         if advance {
             self.advance_read_ptr();
         }
@@ -187,23 +176,20 @@ impl KffMenuState {
     }
 
     /// C64 bus write cycle callback. Returns `Some(CartControlUpdate)` when `$DE02` changes mode.
-    ///
-    /// # Safety
-    /// `dat_buf` must point to a valid 65,536-byte buffer (`SRAM1_DAT_SIZE`).
     #[inline(always)]
-    pub unsafe fn on_write(
+    pub fn on_write(
         &self,
         control: u32,
         addr: u16,
         data: u8,
-        dat_buf: *mut u8,
+        dat: &DatBuffer,
     ) -> Option<CartControlUpdate> {
         if (control & ctrl::IO1) == 0 {
             let reg_off = (addr & 0xFF) as u8;
             match reg_off {
                 reg::DATA => {
                     let ptr = self.write_ptr();
-                    core::ptr::write_volatile(dat_buf.add(ptr as usize), data);
+                    dat.write_u16(ptr, data);
                     self.set_write_ptr(ptr.wrapping_add(1));
                 }
                 reg::CONTROL => {
@@ -249,61 +235,196 @@ impl KffMenuState {
     }
 }
 
+/// Zero-cost `Copy` pairing of [`KffMenuState`] (CCMRAM) and [`DatBuffer`] (SRAM1).
+#[derive(Clone, Copy)]
+pub struct Mailbox<'a> {
+    state: &'a KffMenuState,
+    dat: &'a DatBuffer,
+}
+
+/// Scoped outgoing FIFO transaction. Resets `write_ptr = 0` on creation; consuming
+/// [`Self::send`] executes the `Release` fence, resets FIFO pointers, and writes `$DE01`.
+#[must_use = "call .send(command) to publish staged FIFO bytes to the Launcher"]
+pub struct FifoTx<'a> {
+    mailbox: Mailbox<'a>,
+}
+
+/// Typed handle representing an in-flight command awaiting a Launcher reply on `$DE01`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct PendingReply {
+    expected_cmd: u8,
+}
+
+/// Received Launcher reply with `Acquire` ordering complete and `read_ptr == 0`.
+pub struct MailboxReply<'a> {
+    code: u8,
+    mailbox: Mailbox<'a>,
+}
+
+impl<'a> Mailbox<'a> {
+    pub const fn new(state: &'a KffMenuState, dat: &'a DatBuffer) -> Self {
+        Self { state, dat }
+    }
+
+    pub fn init(&self) {
+        self.state.init();
+    }
+
+    #[inline(always)]
+    pub const fn state(&self) -> &'a KffMenuState {
+        self.state
+    }
+
+    #[inline(always)]
+    pub const fn dat(&self) -> &'a DatBuffer {
+        self.dat
+    }
+
+    #[inline(always)]
+    pub fn on_read_fast(
+        &self,
+        control: u32,
+        addr: u16,
+        launcher_rom: &[u8; LAUNCHER_SIZE],
+    ) -> Option<(u8, bool)> {
+        self.state.on_read_fast(control, addr, launcher_rom, self.dat)
+    }
+
+    #[inline(always)]
+    pub fn advance_read_ptr(&self) {
+        self.state.advance_read_ptr();
+    }
+
+    #[inline(always)]
+    pub fn on_read(
+        &self,
+        control: u32,
+        addr: u16,
+        launcher_rom: &[u8; LAUNCHER_SIZE],
+    ) -> Option<u8> {
+        self.state.on_read(control, addr, launcher_rom, self.dat)
+    }
+
+    #[inline(always)]
+    pub fn on_write(&self, control: u32, addr: u16, data: u8) -> Option<CartControlUpdate> {
+        self.state.on_write(control, addr, data, self.dat)
+    }
+
+    /// Posts a zero-payload command (`CMD_SYNC`, `CMD_UPD_FLASHING`).
+    pub fn post(&self, command: u8) -> PendingReply {
+        self.state.set_command(command);
+        PendingReply {
+            expected_cmd: command,
+        }
+    }
+
+    /// Begins a payload command transaction (resets `write_ptr = 0`).
+    pub fn begin_tx(&self) -> FifoTx<'a> {
+        self.state.set_write_ptr(0);
+        FifoTx { mailbox: *self }
+    }
+
+    /// Non-blocking poll for a Launcher reply matching `pending`.
+    pub fn poll_reply(&self, pending: PendingReply) -> Option<MailboxReply<'a>> {
+        let code = self.state.poll_reply(pending.expected_cmd)?;
+        Some(MailboxReply {
+            code,
+            mailbox: *self,
+        })
+    }
+}
+
+impl FifoTx<'_> {
+    pub fn write(&mut self, bytes: &[u8]) -> &mut Self {
+        self.mailbox.state.stm_write_fifo(self.mailbox.dat, bytes);
+        self
+    }
+
+    pub fn write_u8(&mut self, byte: u8) -> &mut Self {
+        self.write(&[byte])
+    }
+
+    /// Consumes the transaction and publishes `command` to `$DE01`.
+    pub fn send(self, command: u8) -> PendingReply {
+        self.mailbox.post(command)
+    }
+}
+
+impl PendingReply {
+    #[inline(always)]
+    pub const fn command(self) -> u8 {
+        self.expected_cmd
+    }
+}
+
+impl MailboxReply<'_> {
+    #[inline(always)]
+    pub const fn code(&self) -> u8 {
+        self.code
+    }
+
+    pub fn read_u8(&mut self) -> u8 {
+        let mut b = [0u8; 1];
+        self.read_bytes(&mut b);
+        b[0]
+    }
+
+    pub fn read_bytes(&mut self, dst: &mut [u8]) {
+        self.mailbox.state.stm_read_fifo(self.mailbox.dat, dst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory_map::SRAM1_DAT_SIZE;
     use crate::protocol::reply;
-    use core::cell::UnsafeCell;
     use std::boxed::Box;
 
-    fn make_buffers() -> (Box<[u8; LAUNCHER_SIZE]>, Box<UnsafeCell<[u8; SRAM1_DAT_SIZE]>>) {
+    fn make_buffers() -> (Box<[u8; LAUNCHER_SIZE]>, Box<DatBuffer>) {
         let mut rom = Box::new([0xFFu8; LAUNCHER_SIZE]);
         rom[0x0000] = 0xCB; // First byte at $8000
         rom[0x3FFC] = 0x00; // 6502 RESET vector lo ($FFFC)
         rom[0x3FFD] = 0xFB; // 6502 RESET vector hi ($FFFD)
-        (rom, Box::new(UnsafeCell::new([0u8; SRAM1_DAT_SIZE])))
+        (rom, Box::new(DatBuffer::zeroed()))
     }
 
     #[test]
     fn serves_launcher_rom_in_16k_and_ultimax_windows() {
         let (rom, dat) = make_buffers();
-        let dat_ptr = dat.get() as *const u8;
         let menu = KffMenuState::new();
-        menu.init();
+        let mailbox = Mailbox::new(&menu, &dat);
+        mailbox.init();
 
         // /ROML active (low), /ROMH high, /IO1 high
         let roml_ctrl = ctrl::WRITE | ctrl::ROMH | ctrl::IO1 | ctrl::IO2;
-        assert_eq!(unsafe { menu.on_read(roml_ctrl, 0x8000, &rom, dat_ptr) }, Some(0xCB));
+        assert_eq!(mailbox.on_read(roml_ctrl, 0x8000, &rom), Some(0xCB));
 
         // /ROMH active (low) at Ultimax $FFFC/$FFFD
         let romh_ctrl = ctrl::WRITE | ctrl::ROML | ctrl::IO1 | ctrl::IO2;
-        assert_eq!(unsafe { menu.on_read(romh_ctrl, 0xFFFC, &rom, dat_ptr) }, Some(0x00));
-        assert_eq!(unsafe { menu.on_read(romh_ctrl, 0xFFFD, &rom, dat_ptr) }, Some(0xFB));
+        assert_eq!(mailbox.on_read(romh_ctrl, 0xFFFC, &rom), Some(0x00));
+        assert_eq!(mailbox.on_read(romh_ctrl, 0xFFFD, &rom), Some(0xFB));
 
         // No chip select active -> bus stays tri-stated
         let idle_ctrl = ctrl::WRITE | ctrl::ROML | ctrl::ROMH | ctrl::IO1 | ctrl::IO2;
-        assert_eq!(unsafe { menu.on_read(idle_ctrl, 0x0400, &rom, dat_ptr) }, None);
+        assert_eq!(mailbox.on_read(idle_ctrl, 0x0400, &rom), None);
     }
 
     #[test]
     fn performs_full_stm32_c64_mailbox_roundtrip() {
         let (rom, dat) = make_buffers();
-        let dat_ptr = dat.get() as *mut u8;
         let menu = KffMenuState::new();
-        menu.init();
+        let mailbox = Mailbox::new(&menu, &dat);
+        mailbox.init();
 
         let io1_read = ctrl::WRITE | ctrl::ROML | ctrl::ROMH | ctrl::IO2;
         let io1_write = ctrl::ROML | ctrl::ROMH | ctrl::IO2;
 
         // C64 checks ID register at $DE09
-        assert_eq!(
-            unsafe { menu.on_read(io1_read, 0xDE09, &rom, dat_ptr) },
-            Some(KFF_ID_VALUE)
-        );
+        assert_eq!(mailbox.on_read(io1_read, 0xDE09, &rom), Some(KFF_ID_VALUE));
 
         // C64 switches from Ultimax -> 16K mode via $DE02
-        let update = unsafe { menu.on_write(io1_write, 0xDE02, 0x87, dat_ptr) };
+        let update = mailbox.on_write(io1_write, 0xDE02, 0x87);
         assert_eq!(
             update,
             Some(CartControlUpdate {
@@ -312,99 +433,80 @@ mod tests {
             })
         );
 
-        // STM32 stages 4 bytes in FIFO without touching $DE01, then posts CMD_STATUS
-        menu.set_write_ptr(0);
-        unsafe { menu.stm_write_fifo(dat_ptr, &[0x11, 0x22, 0x33, 0x44]) };
-        menu.set_command(cmd::STATUS);
+        // STM32 stages 4 bytes in FIFO via transaction, then posts CMD_STATUS
+        let mut tx = mailbox.begin_tx();
+        tx.write(&[0x11, 0x22, 0x33, 0x44]);
+        let pending = tx.send(cmd::STATUS);
+        assert_eq!(pending.command(), cmd::STATUS);
 
         // C64 polls $DE01, reads 4 bytes from $DE00
-        assert_eq!(unsafe { menu.on_read(io1_read, 0xDE01, &rom, dat_ptr) }, Some(cmd::STATUS));
-        assert_eq!(unsafe { menu.on_read(io1_read, 0xDE00, &rom, dat_ptr) }, Some(0x11));
-        assert_eq!(unsafe { menu.on_read(io1_read, 0xDE00, &rom, dat_ptr) }, Some(0x22));
-        assert_eq!(unsafe { menu.on_read(io1_read, 0xDE00, &rom, dat_ptr) }, Some(0x33));
-        assert_eq!(unsafe { menu.on_read(io1_read, 0xDE00, &rom, dat_ptr) }, Some(0x44));
+        assert_eq!(mailbox.on_read(io1_read, 0xDE01, &rom), Some(cmd::STATUS));
+        assert_eq!(mailbox.on_read(io1_read, 0xDE00, &rom), Some(0x11));
+        assert_eq!(mailbox.on_read(io1_read, 0xDE00, &rom), Some(0x22));
+        assert_eq!(mailbox.on_read(io1_read, 0xDE00, &rom), Some(0x33));
+        assert_eq!(mailbox.on_read(io1_read, 0xDE00, &rom), Some(0x44));
 
         // C64 writes 2 reply bytes to $DE00 and posts REPLY_PING to $DE01
-        unsafe {
-            menu.on_write(io1_write, 0xDE00, 0xDE, dat_ptr);
-            menu.on_write(io1_write, 0xDE00, 0xAD, dat_ptr);
-            menu.on_write(io1_write, 0xDE01, reply::PING, dat_ptr);
-        }
+        mailbox.on_write(io1_write, 0xDE00, 0xDE);
+        mailbox.on_write(io1_write, 0xDE00, 0xAD);
+        mailbox.on_write(io1_write, 0xDE01, reply::PING);
 
         // STM32 receives REPLY_PING and reads back the 2 bytes from FIFO
-        assert_eq!(menu.poll_reply(cmd::STATUS), Some(reply::PING));
+        let mut rep = mailbox.poll_reply(pending).expect("reply must be ready");
+        assert_eq!(rep.code(), reply::PING);
         let mut rx = [0u8; 2];
-        unsafe { menu.stm_read_fifo(dat_ptr, &mut rx) };
+        rep.read_bytes(&mut rx);
         assert_eq!(rx, [0xDE, 0xAD]);
     }
 
     #[test]
     fn protects_id_register_and_exposes_atomic_fifo_pointers() {
         let (rom, dat) = make_buffers();
-        let dat_ptr = dat.get() as *mut u8;
         let menu = KffMenuState::new();
-        menu.init();
+        let mailbox = Mailbox::new(&menu, &dat);
+        mailbox.init();
 
         let io1_read = ctrl::WRITE | ctrl::ROML | ctrl::ROMH | ctrl::IO2;
         let io1_write = ctrl::ROML | ctrl::ROMH | ctrl::IO2;
 
         // Stray C64 write to $DE09 must not corrupt KFF_ID_VALUE
-        unsafe {
-            menu.on_write(io1_write, 0xDE09, 0xFF, dat_ptr);
-        }
-        assert_eq!(
-            unsafe { menu.on_read(io1_read, 0xDE09, &rom, dat_ptr) },
-            Some(KFF_ID_VALUE)
-        );
+        mailbox.on_write(io1_write, 0xDE09, 0xFF);
+        assert_eq!(mailbox.on_read(io1_read, 0xDE09, &rom), Some(KFF_ID_VALUE));
 
         // C64 writes read/write pointers via $DE04..$DE07 and reads them back consistently
-        unsafe {
-            menu.on_write(io1_write, 0xDE04, 0x34, dat_ptr);
-            menu.on_write(io1_write, 0xDE05, 0x12, dat_ptr);
-            menu.on_write(io1_write, 0xDE06, 0x78, dat_ptr);
-            menu.on_write(io1_write, 0xDE07, 0x56, dat_ptr);
-        }
+        mailbox.on_write(io1_write, 0xDE04, 0x34);
+        mailbox.on_write(io1_write, 0xDE05, 0x12);
+        mailbox.on_write(io1_write, 0xDE06, 0x78);
+        mailbox.on_write(io1_write, 0xDE07, 0x56);
         assert_eq!(menu.read_ptr(), 0x1234);
         assert_eq!(menu.write_ptr(), 0x5678);
-        assert_eq!(unsafe { menu.on_read(io1_read, 0xDE04, &rom, dat_ptr) }, Some(0x34));
-        assert_eq!(unsafe { menu.on_read(io1_read, 0xDE05, &rom, dat_ptr) }, Some(0x12));
-        assert_eq!(unsafe { menu.on_read(io1_read, 0xDE06, &rom, dat_ptr) }, Some(0x78));
-        assert_eq!(unsafe { menu.on_read(io1_read, 0xDE07, &rom, dat_ptr) }, Some(0x56));
+        assert_eq!(mailbox.on_read(io1_read, 0xDE04, &rom), Some(0x34));
+        assert_eq!(mailbox.on_read(io1_read, 0xDE05, &rom), Some(0x12));
+        assert_eq!(mailbox.on_read(io1_read, 0xDE06, &rom), Some(0x78));
+        assert_eq!(mailbox.on_read(io1_read, 0xDE07, &rom), Some(0x56));
     }
 
     #[test]
     fn fast_read_defers_fifo_pointer_increment_until_advance() {
         let (rom, dat) = make_buffers();
-        let dat_ptr = dat.get() as *mut u8;
         let menu = KffMenuState::new();
-        menu.init();
+        let mailbox = Mailbox::new(&menu, &dat);
+        mailbox.init();
 
         let io1_read = ctrl::WRITE | ctrl::ROML | ctrl::ROMH | ctrl::IO2;
-        menu.set_write_ptr(0);
-        unsafe { menu.stm_write_fifo(dat_ptr, &[0xAB, 0xCD]) };
-        menu.set_command(cmd::STATUS);
+        let mut tx = mailbox.begin_tx();
+        tx.write(&[0xAB, 0xCD]);
+        let _pending = tx.send(cmd::STATUS);
 
         // Peek $DE00 does not move read_ptr until advance_read_ptr() is called
-        assert_eq!(
-            unsafe { menu.on_read_fast(io1_read, 0xDE00, &rom, dat_ptr) },
-            Some((0xAB, true))
-        );
+        assert_eq!(mailbox.on_read_fast(io1_read, 0xDE00, &rom), Some((0xAB, true)));
         assert_eq!(menu.read_ptr(), 0);
-        menu.advance_read_ptr();
+        mailbox.advance_read_ptr();
         assert_eq!(menu.read_ptr(), 1);
 
         // Next $DE00 read fetches the second byte; non-FIFO reads do not request advance
-        assert_eq!(
-            unsafe { menu.on_read_fast(io1_read, 0xDE00, &rom, dat_ptr) },
-            Some((0xCD, true))
-        );
-        assert_eq!(
-            unsafe { menu.on_read_fast(io1_read, 0xDE01, &rom, dat_ptr) },
-            Some((cmd::STATUS, false))
-        );
-        assert_eq!(
-            unsafe { menu.on_read_fast(io1_read, 0xDE09, &rom, dat_ptr) },
-            Some((KFF_ID_VALUE, false))
-        );
+        assert_eq!(mailbox.on_read_fast(io1_read, 0xDE00, &rom), Some((0xCD, true)));
+        assert_eq!(mailbox.on_read_fast(io1_read, 0xDE01, &rom), Some((cmd::STATUS, false)));
+        assert_eq!(mailbox.on_read_fast(io1_read, 0xDE09, &rom), Some((KFF_ID_VALUE, false)));
     }
 }

@@ -204,9 +204,9 @@ fn package_upd(
     upd.extend_from_slice(&launcher_bytes);
 
     // Gate: validate against both PAL and NTSC rules before writing output artifacts.
-    let info_pal = validate_upd(&upd, false)
+    let info_pal = validate_upd(upd.as_slice(), false)
         .map_err(|e| format!("UPD validation failed (PAL): {e:?}"))?;
-    let _info_ntsc = validate_upd(&upd, true)
+    let _info_ntsc = validate_upd(upd.as_slice(), true)
         .map_err(|e| format!("UPD validation failed (NTSC): {e:?}"))?;
     ui.action(
         "VERIFY",

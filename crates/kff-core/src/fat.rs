@@ -8,6 +8,8 @@
 //! - Bounded paged directory listing (`list_page`) using a single 512-byte sector buffer
 //! - Sequential file reads across cluster chains with cycle guards
 
+use crate::shared_buffer::ByteSink;
+
 /// Maximum decoded filename length retained for C64 browser display & extension matching.
 pub const MAX_NAME_LEN: usize = 36;
 
@@ -675,14 +677,15 @@ impl FatVolume {
         Ok((filled, has_more))
     }
 
-    /// Reads up to `min(entry.size, out.len())` bytes sequentially from a file.
-    pub fn read_file<D: BlockDevice>(
+    /// Reads up to `min(entry.size, out.capacity())` bytes sequentially from a file into any
+    /// [`ByteSink`] (`&mut [u8]`, `&mut [u8; N]`, or `&SharedBuffer<N>`).
+    pub fn read_file<D: BlockDevice, W: ByteSink>(
         &self,
         dev: &mut D,
         entry: &DirEntry,
-        out: &mut [u8],
+        mut out: W,
     ) -> Result<usize, FatError> {
-        let target_len = (entry.size as usize).min(out.len());
+        let target_len = (entry.size as usize).min(out.capacity());
         if target_len == 0 {
             return Ok(0);
         }
@@ -707,61 +710,7 @@ impl FatVolume {
                 }
                 dev.read_sector(base_lba + s, &mut sec)?;
                 let chunk = (target_len - written).min(512);
-                out[written..written + chunk].copy_from_slice(&sec[..chunk]);
-                written += chunk;
-            }
-
-            if written < target_len {
-                let next = self.next_cluster(dev, clus)?;
-                if next == Some(clus) || next == Some(entry.first_cluster) {
-                    return Err(FatError::CorruptClusterChain);
-                }
-                cur = next;
-            }
-        }
-
-        Ok(written)
-    }
-
-    /// Reads an exact file payload into a raw byte buffer (e.g., `DAT_BUFFER` via `SharedPool`).
-    ///
-    /// # Safety
-    /// `out_ptr` must be valid for writes of at least `max_len` bytes.
-    pub unsafe fn read_file_into_ptr<D: BlockDevice>(
-        &self,
-        dev: &mut D,
-        entry: &DirEntry,
-        out_ptr: *mut u8,
-        max_len: usize,
-    ) -> Result<usize, FatError> {
-        let target_len = (entry.size as usize).min(max_len);
-        if target_len == 0 {
-            return Ok(0);
-        }
-
-        let mut sec = [0u8; 512];
-        let mut written = 0usize;
-        let mut cur = Some(entry.first_cluster);
-        let max_clusters = (target_len / (self.sectors_per_cluster as usize * 512)) + 2;
-        let mut visited = 0usize;
-
-        while written < target_len {
-            let clus = cur.ok_or(FatError::UnexpectedEof)?;
-            if visited >= max_clusters {
-                return Err(FatError::CorruptClusterChain);
-            }
-            visited += 1;
-
-            let base_lba = self.checked_cluster_to_lba(clus)?;
-            for s in 0..self.sectors_per_cluster as u32 {
-                if written >= target_len {
-                    break;
-                }
-                dev.read_sector(base_lba + s, &mut sec)?;
-                let chunk = (target_len - written).min(512);
-                for (i, &b) in sec[..chunk].iter().enumerate() {
-                    core::ptr::write_volatile(out_ptr.add(written + i), b);
-                }
+                out.write_chunk(written, &sec[..chunk]);
                 written += chunk;
             }
 
@@ -1031,8 +980,9 @@ mod tests {
                 vol.read_file(&mut disk, &bad_entry, &mut out),
                 Err(FatError::CorruptClusterChain)
             );
+            let shared = crate::shared_buffer::SharedBuffer::<64>::zeroed();
             assert_eq!(
-                unsafe { vol.read_file_into_ptr(&mut disk, &bad_entry, out.as_mut_ptr(), out.len()) },
+                vol.read_file(&mut disk, &bad_entry, &shared),
                 Err(FatError::CorruptClusterChain)
             );
             let mut page = [DirEntry::empty(); 2];
