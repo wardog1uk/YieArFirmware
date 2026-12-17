@@ -459,9 +459,11 @@ impl<'a> MenuSession<'a> {
         ) {
             Ok(res) => res,
             Err(_) => {
+                self.volume = None;
                 self.depth = 0;
                 self.page = 0;
                 self.selected = 0;
+                host.storage_deinit();
                 return self.post_warning(b"SD read error listing dir");
             }
         };
@@ -1337,5 +1339,70 @@ mod tests {
             session.step(&mut host),
             SessionStep::Exited(MenuExit::FlashFailed)
         );
+    }
+
+    #[test]
+    fn dir_read_error_unmounts_deinits_and_recovers_on_card_reinsert() {
+        let state = KffMenuState::new();
+        let dat = Box::new(DatBuffer::zeroed());
+        let mailbox = Mailbox::new(&state, &dat);
+        mailbox.init();
+        let c64 = VirtualC64::new(mailbox);
+
+        let disk = build_fat32_disk(&make_valid_upd(b"Kung Fu Flash/YieAr"));
+        let mut host = FakeHost::with_disk(disk.clone());
+        let mut session = MenuSession::new(mailbox);
+
+        // 1. Sync, mount, and navigate into SUBDIR (depth = 1)
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::SYNC));
+        c64.write_io1(reg::COMMAND, reply::OK);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
+        let _ = c64.read_dir_page();
+        c64.select_row(0);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
+        let (flags, _, _, _, path, _) = c64.read_dir_page();
+        assert_ne!(flags & dir_flags::IN_SUBDIR, 0);
+        assert!(path.starts_with(b"/SUBDIR/ "));
+        host.events.clear();
+
+        // 2. Card removed during browsing -> directory read fails, warns, and deinits storage
+        host.sectors = None;
+        c64.write_io1(reg::COMMAND, reply::DIR_NEXT);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::WARNING));
+        assert_eq!(c64.read_banner_ascii(), b"SD read error listing dir");
+        assert!(
+            host.events.contains(&HostEvent::StorageDeinit),
+            "SD read error must deinitialize storage; events={:?}",
+            host.events
+        );
+
+        // 3. Dismissing warning drops back to mount-retry lifecycle (with banner deduplication)
+        c64.write_io1(reg::COMMAND, reply::OK);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::MESSAGE));
+        assert_eq!(
+            c64.read_banner_ascii(),
+            b"Please insert a FAT16/FAT32 SD card..."
+        );
+        c64.write_io1(reg::COMMAND, reply::OK);
+        assert_eq!(
+            session.step(&mut host),
+            SessionStep::MountRetry { delay_ms: 600 }
+        );
+        // Retry while card is still absent stays deduplicated (no second CMD_MESSAGE)
+        assert_eq!(
+            session.step(&mut host),
+            SessionStep::MountRetry { delay_ms: 600 }
+        );
+        assert_eq!(c64.read_io1(reg::COMMAND), reply::OK);
+
+        // 4. Reinsert valid FAT32 card -> re-initializes storage, remounts, and resumes at root "/"
+        host.events.clear();
+        host.sectors = Some(disk);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
+        assert_eq!(host.events.first(), Some(&HostEvent::StorageInit(true)));
+        let (flags, count, selected, page_no, path, _) = c64.read_dir_page();
+        assert_eq!(flags & dir_flags::IN_SUBDIR, 0);
+        assert_eq!((count, selected, page_no), (3, 0, 0));
+        assert!(path.starts_with(b"/ "));
     }
 }
