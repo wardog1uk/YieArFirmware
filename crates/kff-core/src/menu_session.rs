@@ -41,8 +41,8 @@ impl Default for BusInfo {
 }
 
 /// Zero-cost proof token constructible only inside `menu_session` after Pass-1 validation,
-/// user confirmation, `CMD_UPD_FLASHING` park, `disable_bus()`, Pass-2 re-read and
-/// re-validation, `storage_deinit()`, and `assert_c64_reset()`.
+/// user confirmation, `CMD_UPD_FLASHING` park, `assert_c64_reset()`, `disable_bus()`,
+/// Pass-2 re-read and re-validation, and `storage_deinit()`.
 #[repr(transparent)]
 pub struct VerifiedUpd<'a>(&'a DatBuffer);
 
@@ -81,13 +81,14 @@ pub trait MenuHost: BlockDevice {
     }
 
     /// Masks C64 bus IRQs so `DAT_BUFFER` is exclusive to the MCU during `.upd` Pass 2.
+    /// Called only after [`Self::assert_c64_reset`] so the C64 never executes ROM without bus service.
     fn disable_bus(&mut self);
 
     /// Re-enables C64 bus IRQs and releases `/RESET` after a safe Pass-2 abort
     /// (zero Flash sectors erased).
     fn restore_bus(&mut self);
 
-    /// Asserts C64 `/RESET` immediately before erasing and programming internal Flash.
+    /// Asserts C64 `/RESET` before disabling the cartridge bus for `.upd` Pass 2 and Flash programming.
     fn assert_c64_reset(&mut self);
 
     /// Erases Flash Sectors `0..=3`, programs 65,536 bytes from `image`, and verifies readback.
@@ -560,7 +561,9 @@ impl<'a> MenuSession<'a> {
         };
         let entry = self.entries[entry_idx as usize];
 
-        // Disable C64 bus IRQ before Pass 2 load so DAT_BUFFER is 100% exclusive to MCU.
+        // Assert C64 /RESET before disabling bus IRQs so the 6510 never fetches open-bus
+        // opcodes from cartridge ROM while DAT_BUFFER is 100% exclusive to the MCU.
+        host.assert_c64_reset();
         host.disable_bus();
 
         let is_ntsc = host.bus_info().video_standard == VideoStandard::Ntsc;
@@ -576,7 +579,6 @@ impl<'a> MenuSession<'a> {
         }
 
         host.storage_deinit();
-        host.assert_c64_reset();
 
         let flashed = host.program_upd(VerifiedUpd(self.mailbox.dat()));
         if flashed {
@@ -805,6 +807,8 @@ mod tests {
         corrupt_after_disable: bool,
         fail_after_disable: bool,
         bus_disabled: bool,
+        c64_in_reset: bool,
+        bus_disabled_without_reset: bool,
         flash_succeeds: bool,
         flashed_image: Option<Vec<u8>>,
         events: Vec<HostEvent>,
@@ -821,6 +825,8 @@ mod tests {
                 corrupt_after_disable: false,
                 fail_after_disable: false,
                 bus_disabled: false,
+                c64_in_reset: false,
+                bus_disabled_without_reset: false,
                 flash_succeeds: true,
                 flashed_image: None,
                 events: Vec::new(),
@@ -883,16 +889,21 @@ mod tests {
         }
 
         fn disable_bus(&mut self) {
+            if !self.c64_in_reset {
+                self.bus_disabled_without_reset = true;
+            }
             self.bus_disabled = true;
             self.push_event(HostEvent::DisableBus);
         }
 
         fn restore_bus(&mut self) {
             self.bus_disabled = false;
+            self.c64_in_reset = false;
             self.push_event(HostEvent::RestoreBus);
         }
 
         fn assert_c64_reset(&mut self) {
+            self.c64_in_reset = true;
             self.push_event(HostEvent::AssertC64Reset);
         }
 
@@ -1201,6 +1212,39 @@ mod tests {
         );
     }
 
+    /// Drives a fresh session through `CMD_SYNC`, initial `CMD_DIR_PAGE`, selecting `YIEAR.UPD`
+    /// (row 1), confirming `[Y]`, and acknowledging `CMD_UPD_FLASHING` so the next
+    /// `session.step()` executes Pass 2. Returns the decoded name from `CMD_UPD_CONFIRM`.
+    fn drive_to_upd_pass2(
+        session: &mut MenuSession<'_>,
+        host: &mut FakeHost,
+        c64: &VirtualC64<'_>,
+    ) -> Vec<u8> {
+        assert_eq!(session.step(host), SessionStep::WaitingReply(cmd::SYNC));
+        c64.write_io1(reg::COMMAND, reply::OK);
+        assert_eq!(session.step(host), SessionStep::WaitingReply(cmd::DIR_PAGE));
+        let _ = c64.read_dir_page();
+
+        // Select YIEAR.UPD (row 1) -> Pass 1 validates -> CMD_UPD_CONFIRM overwrites DAT_BUFFER[0..21]
+        c64.select_row(1);
+        assert_eq!(
+            session.step(host),
+            SessionStep::WaitingReply(cmd::UPD_CONFIRM)
+        );
+        let confirm_name = c64.read_upd_confirm_name();
+
+        // Confirm -> CMD_UPD_FLASHING -> Launcher parks & acks
+        c64.write_io1(reg::COMMAND, reply::CONFIRM_OK);
+        assert_eq!(
+            session.step(host),
+            SessionStep::WaitingReply(cmd::UPD_FLASHING)
+        );
+        assert_eq!(c64.read_io1(reg::COMMAND), cmd::UPD_FLASHING);
+        c64.write_io1(reg::COMMAND, reply::OK);
+
+        confirm_name
+    }
+
     #[test]
     fn upd_two_pass_happy_path_enforces_exact_ordering_and_clean_flash_bytes() {
         let state = KffMenuState::new();
@@ -1213,23 +1257,10 @@ mod tests {
         let mut host = FakeHost::with_disk(build_fat32_disk(&upd));
         let mut session = MenuSession::new(mailbox);
 
-        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::SYNC));
-        c64.write_io1(reg::COMMAND, reply::OK);
-        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
-        let _ = c64.read_dir_page();
+        let confirm_name = drive_to_upd_pass2(&mut session, &mut host, &c64);
+        assert_eq!(confirm_name, b"Kung Fu Flash/YieAr");
 
-        // Select YIEAR.UPD (row 1) -> Pass 1 validates -> CMD_UPD_CONFIRM overwrites DAT_BUFFER[0..21]
-        c64.select_row(1);
-        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::UPD_CONFIRM));
-        assert_eq!(c64.read_upd_confirm_name(), b"Kung Fu Flash/YieAr");
-
-        // Confirm -> CMD_UPD_FLASHING
-        c64.write_io1(reg::COMMAND, reply::CONFIRM_OK);
-        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::UPD_FLASHING));
-        assert_eq!(c64.read_io1(reg::COMMAND), cmd::UPD_FLASHING);
-
-        // Launcher parks & acks -> Pass 2 re-reads clean 64 KB -> deinit -> reset -> flash
-        c64.write_io1(reg::COMMAND, reply::OK);
+        // Launcher parked & acked -> assert reset -> disable bus -> Pass 2 re-reads clean 64 KB -> deinit -> flash
         assert_eq!(
             session.step(&mut host),
             SessionStep::Exited(MenuExit::FlashComplete)
@@ -1239,10 +1270,10 @@ mod tests {
             vec![
                 HostEvent::StorageInit(true),
                 HostEvent::ReadBatch,
+                HostEvent::AssertC64Reset,
                 HostEvent::DisableBus,
                 HostEvent::ReadBatch,
                 HostEvent::StorageDeinit,
-                HostEvent::AssertC64Reset,
                 HostEvent::ProgramUpd(true),
             ]
         );
@@ -1263,16 +1294,7 @@ mod tests {
         host.corrupt_after_disable = true;
         let mut session = MenuSession::new(mailbox);
 
-        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::SYNC));
-        c64.write_io1(reg::COMMAND, reply::OK);
-        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
-        let _ = c64.read_dir_page();
-        c64.select_row(1);
-        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::UPD_CONFIRM));
-        let _ = c64.read_upd_confirm_name();
-        c64.write_io1(reg::COMMAND, reply::CONFIRM_OK);
-        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::UPD_FLASHING));
-        c64.write_io1(reg::COMMAND, reply::OK);
+        let _ = drive_to_upd_pass2(&mut session, &mut host, &c64);
 
         // Pass 2 detects corrupted SP -> restores bus, never erases Flash, displays warning
         assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::WARNING));
@@ -1284,6 +1306,7 @@ mod tests {
             vec![
                 HostEvent::StorageInit(true),
                 HostEvent::ReadBatch,
+                HostEvent::AssertC64Reset,
                 HostEvent::DisableBus,
                 HostEvent::ReadBatch,
                 HostEvent::RestoreBus,
@@ -1404,5 +1427,46 @@ mod tests {
         assert_eq!(flags & dir_flags::IN_SUBDIR, 0);
         assert_eq!((count, selected, page_no), (3, 0, 0));
         assert!(path.starts_with(b"/ "));
+    }
+
+    #[test]
+    fn upd_pass2_asserts_c64_reset_before_disabling_bus() {
+        for corrupt_pass2 in [false, true] {
+            let state = KffMenuState::new();
+            let dat = Box::new(DatBuffer::zeroed());
+            let mailbox = Mailbox::new(&state, &dat);
+            mailbox.init();
+            let c64 = VirtualC64::new(mailbox);
+
+            let upd = make_valid_upd(b"Kung Fu Flash/YieAr");
+            let mut host = FakeHost::with_disk(build_fat32_disk(&upd));
+            host.corrupt_after_disable = corrupt_pass2;
+            let mut session = MenuSession::new(mailbox);
+
+            let _ = drive_to_upd_pass2(&mut session, &mut host, &c64);
+            let _ = session.step(&mut host);
+
+            assert!(
+                !host.bus_disabled_without_reset,
+                "disable_bus() must never run while C64 /RESET is deasserted (corrupt_pass2={corrupt_pass2}); events={:?}",
+                host.events
+            );
+            let reset_pos = host
+                .events
+                .iter()
+                .position(|&ev| ev == HostEvent::AssertC64Reset)
+                .expect("AssertC64Reset must be called");
+            let disable_pos = host
+                .events
+                .iter()
+                .position(|&ev| ev == HostEvent::DisableBus)
+                .expect("DisableBus must be called");
+            assert!(
+                reset_pos < disable_pos,
+                "AssertC64Reset must precede DisableBus (corrupt_pass2={corrupt_pass2}); events={:?}",
+                host.events
+            );
+            assert_eq!(host.c64_in_reset, !corrupt_pass2);
+        }
     }
 }
