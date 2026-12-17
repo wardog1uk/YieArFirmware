@@ -149,6 +149,7 @@ pub mod scs {
     pub const SYSTICK_CTRL_COUNTFLAG: u32 = 1 << 16;
 
     pub const NVIC_ISER0: u32 = 0xE000_E100;
+    pub const NVIC_ICER0: u32 = 0xE000_E180;
     pub const NVIC_ICPR0: u32 = 0xE000_E280;
     pub const NVIC_IPR_BASE: u32 = 0xE000_E400;
 
@@ -196,6 +197,16 @@ pub mod irq {
     #[inline]
     pub unsafe fn enable(irqn: u8) {
         let reg = super::scs::NVIC_ISER0 + 4 * ((irqn / 32) as u32);
+        super::write_reg(reg, 1u32 << (irqn % 32));
+    }
+
+    /// Disables an NVIC external interrupt (`0..=81`).
+    ///
+    /// # Safety
+    /// `irqn` must be a valid STM32F405 external IRQ number (`0..=81`).
+    #[inline]
+    pub unsafe fn disable(irqn: u8) {
+        let reg = super::scs::NVIC_ICER0 + 4 * ((irqn / 32) as u32);
         super::write_reg(reg, 1u32 << (irqn % 32));
     }
 

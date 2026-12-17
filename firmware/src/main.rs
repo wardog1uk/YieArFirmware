@@ -143,6 +143,9 @@ impl MenuHost for Stm32Host {
     }
 
     fn program_upd(&mut self, image: VerifiedUpd<'_>) -> bool {
+        // Mask EXTI4 before erasing Sectors 0..=3 so a latched or subsequent Menu button press
+        // cannot trigger a reboot during 64 KB readback verification or the FlashFailed loop.
+        c64_bus::disable_menu_button_irq();
         // SAFETY: Firmware executes from remapped SRAM1; `VerifiedUpd` guarantees a Pass-2
         // validated 64 KB image in `DAT_BUFFER` with C64 bus disabled and `/RESET` asserted.
         unsafe { flash::program_upd_sectors(image.as_ptr()) }

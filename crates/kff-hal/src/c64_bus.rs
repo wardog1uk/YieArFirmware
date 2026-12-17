@@ -98,6 +98,29 @@ pub fn enable_menu_button_irq() {
         irq::clear_pending(irq::EXTI4_IRQN);
         dsb();
         modify_reg(exti::IMR, 0, exti::LINE4);
+        irq::enable(irq::EXTI4_IRQN);
+    }
+}
+
+/// Masks the physical Menu button (`EXTI4` / `PA4`) interrupt in both `EXTI` and `NVIC`,
+/// clearing any latched pending flags so it cannot fire across Flash erase, readback
+/// verification, or fault states.
+pub fn disable_menu_button_irq() {
+    unsafe {
+        let primask = read_primask();
+        disable_irq();
+        modify_reg(exti::IMR, exti::LINE4, 0);
+        let _ = read_reg(exti::IMR);
+        write_reg(exti::PR, exti::LINE4);
+        let _ = read_reg(exti::PR);
+        dsb();
+        irq::disable(irq::EXTI4_IRQN);
+        irq::clear_pending(irq::EXTI4_IRQN);
+        dsb();
+        isb();
+        if (primask & 1) == 0 {
+            enable_irq();
+        }
     }
 }
 
