@@ -84,8 +84,9 @@ pub trait MenuHost: BlockDevice {
     /// Called only after [`Self::assert_c64_reset`] so the C64 never executes ROM without bus service.
     fn disable_bus(&mut self);
 
-    /// Re-enables C64 bus IRQs and releases `/RESET` after a safe Pass-2 abort
-    /// (zero Flash sectors erased).
+    /// Restores Ultimax cartridge mode, re-enables C64 bus IRQs, and releases `/RESET`
+    /// after a safe Pass-2 abort (zero Flash sectors erased) so the **Launcher** reboots
+    /// cleanly and re-syncs over the **Mailbox**.
     fn restore_bus(&mut self);
 
     /// Asserts C64 `/RESET` before disabling the cartridge bus for `.upd` Pass 2 and Flash programming.
@@ -125,6 +126,10 @@ pub enum MenuExit {
 enum Phase {
     Start,
     WaitSync(PendingReply),
+    WaitRecoverySync {
+        pending: PendingReply,
+        warning: &'static [u8],
+    },
     Mounting {
         last_state: u8,
     },
@@ -214,6 +219,12 @@ impl<'a> MenuSession<'a> {
                     return SessionStep::WaitingReply(pending.command());
                 }
                 self.try_mount(host, 0)
+            }
+            Phase::WaitRecoverySync { pending, warning } => {
+                if self.mailbox.poll_reply(pending).is_none() {
+                    return SessionStep::WaitingReply(pending.command());
+                }
+                self.post_warning(warning)
             }
             Phase::Mounting { last_state } => self.try_mount(host, last_state),
             Phase::WaitMountBanner {
@@ -574,8 +585,15 @@ impl<'a> MenuSession<'a> {
 
         if !reread_ok {
             // Safe abort: zero Flash sectors were erased.
+            // Post CMD_SYNC before releasing C64 /RESET so the rebooting Launcher
+            // completes its initial sync handshake before receiving the warning banner.
+            let pending = self.mailbox.post(cmd::SYNC);
             host.restore_bus();
-            return self.post_warning(b"UPD verify failed before erase");
+            self.phase = Phase::WaitRecoverySync {
+                pending,
+                warning: b"UPD verify failed before erase",
+            };
+            return SessionStep::WaitingReply(pending.command());
         }
 
         host.storage_deinit();
@@ -1296,11 +1314,12 @@ mod tests {
 
         let _ = drive_to_upd_pass2(&mut session, &mut host, &c64);
 
-        // Pass 2 detects corrupted SP -> restores bus, never erases Flash, displays warning
-        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::WARNING));
-        assert_eq!(c64.read_banner_ascii(), b"UPD verify failed before erase");
+        // Pass 2 detects corrupted SP -> posts CMD_SYNC, restores bus to reboot Launcher, never erases Flash
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::SYNC));
+        assert_eq!(c64.read_io1(reg::COMMAND), cmd::SYNC);
         assert!(host.flashed_image.is_none());
         assert!(!host.bus_disabled);
+        assert!(!host.c64_in_reset);
         assert_eq!(
             host.events,
             vec![
@@ -1313,7 +1332,11 @@ mod tests {
             ]
         );
 
-        // Dismissing warning returns to browser cleanly
+        // Rebooted Launcher completes CMD_SYNC -> receives Pass-2 abort warning -> returns to browser
+        c64.write_io1(reg::COMMAND, reply::OK);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::WARNING));
+        assert_eq!(c64.read_banner_ascii(), b"UPD verify failed before erase");
+
         c64.write_io1(reg::COMMAND, reply::OK);
         assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
     }
@@ -1467,6 +1490,93 @@ mod tests {
                 host.events
             );
             assert_eq!(host.c64_in_reset, !corrupt_pass2);
+        }
+    }
+
+    #[test]
+    fn upd_pass2_abort_resyncs_rebooted_launcher_before_warning() {
+        /// Faithful model of `launcher/src/main.c` across reset and `CMD_UPD_FLASHING`:
+        /// - `BootSync`: spins in `do { cmd = kff_wait_cmd(CMD_NONE); } while (cmd != CMD_SYNC);`
+        /// - `DispatchLoop`: handles normal commands in the main loop
+        /// - `ParkedForever`: `for (;;) {}` — never polls `$DE01` again until C64 resets
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum LauncherState {
+            BootSync,
+            DispatchLoop,
+            ParkedForever,
+        }
+
+        let poll_launcher = |state: &mut LauncherState, c64: &VirtualC64<'_>| -> Option<Vec<u8>> {
+            match *state {
+                LauncherState::BootSync => {
+                    if c64.read_io1(reg::COMMAND) == cmd::SYNC {
+                        c64.write_io1(reg::COMMAND, reply::OK);
+                        *state = LauncherState::DispatchLoop;
+                    }
+                    None
+                }
+                LauncherState::DispatchLoop => {
+                    if c64.read_io1(reg::COMMAND) == cmd::WARNING {
+                        let msg = c64.read_banner_ascii();
+                        c64.write_io1(reg::COMMAND, reply::OK);
+                        Some(msg)
+                    } else {
+                        None
+                    }
+                }
+                LauncherState::ParkedForever => None,
+            }
+        };
+
+        for (corrupt_pass2, fail_pass2) in [(true, false), (false, true)] {
+            let state = KffMenuState::new();
+            let dat = Box::new(DatBuffer::zeroed());
+            let mailbox = Mailbox::new(&state, &dat);
+            mailbox.init();
+            let c64 = VirtualC64::new(mailbox);
+
+            let upd = make_valid_upd(b"Kung Fu Flash/YieAr");
+            let mut host = FakeHost::with_disk(build_fat32_disk(&upd));
+            host.corrupt_after_disable = corrupt_pass2;
+            host.fail_after_disable = fail_pass2;
+            let mut session = MenuSession::new(mailbox);
+
+            // 1. Drive through CMD_SYNC -> DIR_PAGE -> UPD_CONFIRM -> CMD_UPD_FLASHING
+            let _ = drive_to_upd_pass2(&mut session, &mut host, &c64);
+            let mut launcher = LauncherState::ParkedForever;
+            assert_eq!(poll_launcher(&mut launcher, &c64), None);
+
+            // 2. Pass-2 fails before erase -> STM32 resets C64 and restores bus, rebooting Launcher
+            let step_after_abort = session.step(&mut host);
+            assert!(host.flashed_image.is_none());
+            assert!(!host.bus_disabled);
+            assert!(!host.c64_in_reset);
+            if host.events.contains(&HostEvent::AssertC64Reset)
+                && host.events.last() == Some(&HostEvent::RestoreBus)
+            {
+                launcher = LauncherState::BootSync;
+            }
+            assert_eq!(launcher, LauncherState::BootSync);
+
+            // Before the rebooted Launcher replies, polling step() remains waiting on CMD_SYNC
+            assert_eq!(step_after_abort, SessionStep::WaitingReply(cmd::SYNC));
+            assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::SYNC));
+
+            // 3. Rebooted Launcher in BootSync completes CMD_SYNC -> enters DispatchLoop
+            assert_eq!(poll_launcher(&mut launcher, &c64), None);
+            assert_eq!(launcher, LauncherState::DispatchLoop);
+
+            // 4. MenuSession delivers warning -> Launcher displays it & replies OK -> returns to browser
+            assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::WARNING));
+            assert_eq!(
+                poll_launcher(&mut launcher, &c64).as_deref(),
+                Some(b"UPD verify failed before erase".as_slice())
+            );
+
+            assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
+            let (_flags, count, _sel, _page, path, _) = c64.read_dir_page();
+            assert_eq!(count, 3);
+            assert!(path.starts_with(b"/ "));
         }
     }
 }

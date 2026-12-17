@@ -18,6 +18,12 @@ static KFF_MENU: KffMenuState = KffMenuState::new();
 /// Canonical pairing of CCMRAM Mailbox state and upper-SRAM1 64 KB `DAT_BUFFER`.
 const MAILBOX: Mailbox<'static> = Mailbox::new(&KFF_MENU, &memory::DAT_BUFFER);
 
+/// Cartridge control state required to boot or recover the C64 **Launcher** via Ultimax reset.
+const LAUNCHER_CART_CTRL: CartControlUpdate = CartControlUpdate {
+    mode: CartMode::Ultimax,
+    led_on: true,
+};
+
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     c64_bus::disable_and_reset();
@@ -128,6 +134,7 @@ impl MenuHost for Stm32Host {
     }
 
     fn restore_bus(&mut self) {
+        c64_bus::set_cart_control(LAUNCHER_CART_CTRL);
         self.video_standard = c64_bus::enable_bus_and_release_reset(self.phi2_offset);
     }
 
@@ -159,13 +166,7 @@ pub extern "C" fn kff_main() -> ! {
     let _ = core::hint::black_box(memory::CRT_RAM_BUF.as_ptr());
 
     MAILBOX.init();
-    c64_bus::init_interface(
-        kff_menu_bus_handler,
-        CartControlUpdate {
-            mode: CartMode::Ultimax,
-            led_on: true,
-        },
-    );
+    c64_bus::init_interface(kff_menu_bus_handler, LAUNCHER_CART_CTRL);
     c64_bus::enable_menu_button_irq();
 
     let phi2_offset: i8 = 0;
