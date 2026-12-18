@@ -11,18 +11,29 @@
 //!   `$DE02` cartridge mode switch, `$DE04..$DE07` atomic 16-bit FIFO pointers,
 //!   read-only `$DE09` cartridge ID, and Mailbox RAM (`kff_ram`).
 
-use core::sync::atomic::{compiler_fence, AtomicU16, AtomicU8, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU16, AtomicU8, Ordering};
 
 use crate::bus::{ctrl, CartControlUpdate, CartMode};
 use crate::memory_map::LAUNCHER_SIZE;
 use crate::protocol::{cmd, reg, KFF_ID_VALUE};
 use crate::shared_buffer::DatBuffer;
+use crate::upd::FW_NAME_SIZE;
+
+/// Byte offset inside the 16 KB Launcher ROM where the 9-byte virtual `CBM80` header sits
+/// immediately after the 20-byte `.upd` PETSCII compatibility marker (`0x0000..0x0013`).
+pub const CBM80_HEADER_OFFSET: usize = FW_NAME_SIZE;
+/// Length of a standard C64 `CBM80` cartridge autostart header (`$8000..$8008`).
+pub const CBM80_HEADER_LEN: usize = 9;
+/// PETSCII `"CBM80"` signature checked by C64 KERNAL `$FD02` at `$8004..$8008`.
+pub const CBM80_SIGNATURE: [u8; 5] = [0xC3, 0xC2, 0xCD, 0x38, 0x30];
 
 /// Interrupt-safe stateful Mailbox backing the C64 Launcher over `$DE00..$DEFF`.
 pub struct KffMenuState {
     kff_ram: [AtomicU8; 256],
     read_ptr: AtomicU16,
     write_ptr: AtomicU16,
+    in_16k_mode: AtomicBool,
+    resync_requested: AtomicBool,
 }
 
 impl Default for KffMenuState {
@@ -39,6 +50,8 @@ impl KffMenuState {
             kff_ram: [ZERO; 256],
             read_ptr: AtomicU16::new(0),
             write_ptr: AtomicU16::new(0),
+            in_16k_mode: AtomicBool::new(false),
+            resync_requested: AtomicBool::new(false),
         }
     }
 
@@ -48,7 +61,21 @@ impl KffMenuState {
             slot.store(0, Ordering::Relaxed);
         }
         self.kff_ram[reg::ID as usize].store(KFF_ID_VALUE, Ordering::Relaxed);
+        self.reset_mode_to_ultimax();
         self.set_command(cmd::NONE);
+    }
+
+    /// Resets cartridge mode tracking back to Ultimax boot before releasing C64 `/RESET`.
+    pub fn reset_mode_to_ultimax(&self) {
+        self.in_16k_mode.store(false, Ordering::Relaxed);
+        self.resync_requested.store(false, Ordering::Release);
+    }
+
+    /// Atomically checks and clears whether the C64 Launcher restarted while already in 16K mode
+    /// (for example after an internal reset on a Commodore 64 Ultimate or a C64-side reset).
+    #[inline(always)]
+    pub fn take_resync_requested(&self) -> bool {
+        self.resync_requested.swap(false, Ordering::AcqRel)
     }
 
     #[inline(always)]
@@ -127,7 +154,14 @@ impl KffMenuState {
         dat: &DatBuffer,
     ) -> Option<(u8, bool)> {
         if (control & (ctrl::ROML | ctrl::ROMH)) != (ctrl::ROML | ctrl::ROMH) {
-            return Some((launcher_rom[(addr & 0x3FFF) as usize], false));
+            let mut off = (addr & 0x3FFF) as usize;
+            // Remap C64 $8000..$8008 to the virtual CBM80 header at 0x0014..0x001C while keeping
+            // Flash Sector 3 0x0000..0x0013 intact for bidirectional .upd compatibility.
+            // /ROMH always has `off >= 0x2000`, so this only affects /ROML $8000..$8008.
+            if off < CBM80_HEADER_LEN {
+                off += CBM80_HEADER_OFFSET;
+            }
+            return Some((launcher_rom[off], false));
         }
 
         if (control & ctrl::IO1) == 0 {
@@ -194,11 +228,19 @@ impl KffMenuState {
                 }
                 reg::CONTROL => {
                     if (data & 0x01) != 0 {
+                        let was_16k = self.in_16k_mode.swap(true, Ordering::Relaxed);
+                        if was_16k
+                            && self.kff_ram[reg::COMMAND as usize].load(Ordering::Relaxed)
+                                != cmd::SYNC
+                        {
+                            self.resync_requested.store(true, Ordering::Release);
+                        }
                         return Some(CartControlUpdate {
                             mode: CartMode::Mode16k,
                             led_on: true,
                         });
                     } else {
+                        self.in_16k_mode.store(false, Ordering::Relaxed);
                         return Some(CartControlUpdate {
                             mode: CartMode::None,
                             led_on: false,
@@ -269,6 +311,17 @@ impl<'a> Mailbox<'a> {
 
     pub fn init(&self) {
         self.state.init();
+    }
+
+    /// Resets cartridge mode tracking back to Ultimax boot before releasing C64 `/RESET`.
+    pub fn reset_mode_to_ultimax(&self) {
+        self.state.reset_mode_to_ultimax();
+    }
+
+    /// Atomically checks and clears a pending C64-side 16K-mode restart resync request.
+    #[inline(always)]
+    pub fn take_resync_requested(&self) -> bool {
+        self.state.take_resync_requested()
     }
 
     #[inline(always)]
@@ -383,31 +436,83 @@ mod tests {
 
     fn make_buffers() -> (Box<[u8; LAUNCHER_SIZE]>, Box<DatBuffer>) {
         let mut rom = Box::new([0xFFu8; LAUNCHER_SIZE]);
-        rom[0x0000] = 0xCB; // First byte at $8000
+        rom[0x0000] = 0xCB; // First byte of .upd compatibility marker in Flash
+        rom[0x0009] = 0x55; // First non-remapped byte at $8009
+        // Virtual CBM80 header at 0x0014..0x001C: cold=$801D, warm=$8042, "CBM80"
+        rom[CBM80_HEADER_OFFSET] = 0x1D;
+        rom[CBM80_HEADER_OFFSET + 1] = 0x80;
+        rom[CBM80_HEADER_OFFSET + 2] = 0x42;
+        rom[CBM80_HEADER_OFFSET + 3] = 0x80;
+        rom[CBM80_HEADER_OFFSET + 4..CBM80_HEADER_OFFSET + CBM80_HEADER_LEN]
+            .copy_from_slice(&CBM80_SIGNATURE);
+        rom[0x2000] = 0xA0; // First byte of /ROMH ($A000 in 16K / $E000 in Ultimax)
         rom[0x3FFC] = 0x00; // 6502 RESET vector lo ($FFFC)
         rom[0x3FFD] = 0xFB; // 6502 RESET vector hi ($FFFD)
         (rom, Box::new(DatBuffer::zeroed()))
     }
 
     #[test]
-    fn serves_launcher_rom_in_16k_and_ultimax_windows() {
+    fn serves_launcher_rom_and_virtual_cbm80_header() {
         let (rom, dat) = make_buffers();
         let menu = KffMenuState::new();
         let mailbox = Mailbox::new(&menu, &dat);
         mailbox.init();
 
-        // /ROML active (low), /ROMH high, /IO1 high
+        // /ROML active (low), /ROMH high, /IO1 high: $8000..$8008 serves virtual CBM80 header
         let roml_ctrl = ctrl::WRITE | ctrl::ROMH | ctrl::IO1 | ctrl::IO2;
-        assert_eq!(mailbox.on_read(roml_ctrl, 0x8000, &rom), Some(0xCB));
+        assert_eq!(mailbox.on_read(roml_ctrl, 0x8000, &rom), Some(0x1D));
+        assert_eq!(mailbox.on_read(roml_ctrl, 0x8001, &rom), Some(0x80));
+        assert_eq!(mailbox.on_read(roml_ctrl, 0x8002, &rom), Some(0x42));
+        assert_eq!(mailbox.on_read(roml_ctrl, 0x8003, &rom), Some(0x80));
+        for (i, &expected) in CBM80_SIGNATURE.iter().enumerate() {
+            assert_eq!(
+                mailbox.on_read(roml_ctrl, 0x8004 + i as u16, &rom),
+                Some(expected)
+            );
+        }
+        // Bytes past $8008 map directly without offset
+        assert_eq!(mailbox.on_read(roml_ctrl, 0x8009, &rom), Some(0x55));
 
-        // /ROMH active (low) at Ultimax $FFFC/$FFFD
+        // /ROMH active (low) at 16K $A000 and Ultimax $FFFC/$FFFD is never remapped
         let romh_ctrl = ctrl::WRITE | ctrl::ROML | ctrl::IO1 | ctrl::IO2;
+        assert_eq!(mailbox.on_read(romh_ctrl, 0xA000, &rom), Some(0xA0));
         assert_eq!(mailbox.on_read(romh_ctrl, 0xFFFC, &rom), Some(0x00));
         assert_eq!(mailbox.on_read(romh_ctrl, 0xFFFD, &rom), Some(0xFB));
 
         // No chip select active -> bus stays tri-stated
         let idle_ctrl = ctrl::WRITE | ctrl::ROML | ctrl::ROMH | ctrl::IO1 | ctrl::IO2;
         assert_eq!(mailbox.on_read(idle_ctrl, 0x0400, &rom), None);
+    }
+
+    #[test]
+    fn flags_resync_only_when_reentering_16k_mode_after_sync() {
+        let (_rom, dat) = make_buffers();
+        let menu = KffMenuState::new();
+        let mailbox = Mailbox::new(&menu, &dat);
+        mailbox.init();
+
+        let io1_write = ctrl::ROML | ctrl::ROMH | ctrl::IO2;
+
+        // Initial Ultimax -> 16K switch must not request a resync.
+        let _ = mailbox.post(cmd::SYNC);
+        let _ = mailbox.on_write(io1_write, 0xDE02, 0x87);
+        assert!(!mailbox.take_resync_requested());
+
+        // A second 16K write while CMD_SYNC is still pending does not need a resync either.
+        let _ = mailbox.on_write(io1_write, 0xDE02, 0x87);
+        assert!(!mailbox.take_resync_requested());
+
+        // Once C64 has moved past CMD_SYNC (e.g., replied OK or STM32 posted DIR_PAGE),
+        // a 16K-mode restart via CBM80 must raise the one-shot resync flag.
+        let _ = mailbox.on_write(io1_write, 0xDE01, reply::OK);
+        let _ = mailbox.on_write(io1_write, 0xDE02, 0x87);
+        assert!(mailbox.take_resync_requested());
+        assert!(!mailbox.take_resync_requested());
+
+        // Resetting back to Ultimax clears 16K tracking so the next Ultimax boot is clean.
+        mailbox.reset_mode_to_ultimax();
+        let _ = mailbox.on_write(io1_write, 0xDE02, 0x87);
+        assert!(!mailbox.take_resync_requested());
     }
 
     #[test]

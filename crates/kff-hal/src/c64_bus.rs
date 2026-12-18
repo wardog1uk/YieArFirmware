@@ -6,7 +6,7 @@ use core::sync::atomic::{compiler_fence, Ordering};
 
 use kff_core::bus::{
     classify_video_standard, compute_bus_timing, ctrl, is_valid_phi2_period, CartControlUpdate,
-    CartMode, VideoStandard, WRITE_SAMPLE_LEAD,
+    VideoStandard, WRITE_SAMPLE_LEAD,
 };
 use kff_core::memory_map::SRAM1_BASE;
 
@@ -151,19 +151,8 @@ pub fn install_bus_handler(handler: unsafe extern "C" fn()) {
 /// Applies `/GAME`, `/EXROM`, and status LED state in a single atomic `GPIOC->BSRR` store.
 #[inline(always)]
 pub fn set_cart_control(update: CartControlUpdate) {
-    let mode_bits = match update.mode {
-        CartMode::None => pins::PC15_EXROM_HIGH | pins::PC14_GAME_HIGH,
-        CartMode::Mode8k => pins::PC15_EXROM_LOW | pins::PC14_GAME_HIGH,
-        CartMode::Mode16k => pins::PC15_EXROM_LOW | pins::PC14_GAME_LOW,
-        CartMode::Ultimax => pins::PC15_EXROM_HIGH | pins::PC14_GAME_LOW,
-    };
-    let led_bit = if update.led_on {
-        pins::PC13_LED_ON
-    } else {
-        pins::PC13_LED_OFF
-    };
     unsafe {
-        write_reg(g::GPIOC_BASE + g::BSRR, mode_bits | led_bit);
+        write_reg(g::GPIOC_BASE + g::BSRR, gpio::cart_control_bsrr(update));
     }
 }
 

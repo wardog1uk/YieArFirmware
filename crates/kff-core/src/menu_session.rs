@@ -126,6 +126,7 @@ pub enum MenuExit {
 enum Phase {
     Start,
     WaitSync(PendingReply),
+    WaitResync(PendingReply),
     WaitRecoverySync {
         pending: PendingReply,
         warning: &'static [u8],
@@ -208,8 +209,27 @@ impl<'a> MenuSession<'a> {
     ///
     /// Never sleeps (`host.delay_ms` is not called) and never spins waiting for `$DE01`.
     pub fn step<H: MenuHost>(&mut self, host: &mut H) -> SessionStep {
+        // Handle C64-side resets that re-entered the Launcher via virtual CBM80 in 16K mode
+        // (e.g. Commodore 64 Ultimate's post-release internal reset or a manual C64 reset).
+        // `take_resync_requested()` clears the flag *before* `post(cmd::SYNC)` so a subsequent
+        // reset preempting between the two simply triggers a harmless idempotent re-post.
+        if !matches!(self.phase, Phase::Start | Phase::Exited(_))
+            && self.mailbox.take_resync_requested()
+        {
+            let pending = self.mailbox.post(cmd::SYNC);
+            self.phase = match self.phase {
+                Phase::WaitSync(_) => Phase::WaitSync(pending),
+                Phase::WaitRecoverySync { warning, .. } => {
+                    Phase::WaitRecoverySync { pending, warning }
+                }
+                _ => Phase::WaitResync(pending),
+            };
+            return SessionStep::WaitingReply(pending.command());
+        }
+
         match self.phase {
             Phase::Start => {
+                let _ = self.mailbox.take_resync_requested();
                 let pending = self.mailbox.post(cmd::SYNC);
                 self.phase = Phase::WaitSync(pending);
                 SessionStep::WaitingReply(pending.command())
@@ -219,6 +239,16 @@ impl<'a> MenuSession<'a> {
                     return SessionStep::WaitingReply(pending.command());
                 }
                 self.try_mount(host, 0)
+            }
+            Phase::WaitResync(pending) => {
+                if self.mailbox.poll_reply(pending).is_none() {
+                    return SessionStep::WaitingReply(pending.command());
+                }
+                if self.volume.is_some() {
+                    self.load_dir_page(host)
+                } else {
+                    self.try_mount(host, 0)
+                }
             }
             Phase::WaitRecoverySync { pending, warning } => {
                 if self.mailbox.poll_reply(pending).is_none() {
@@ -585,8 +615,10 @@ impl<'a> MenuSession<'a> {
 
         if !reread_ok {
             // Safe abort: zero Flash sectors were erased.
-            // Post CMD_SYNC before releasing C64 /RESET so the rebooting Launcher
-            // completes its initial sync handshake before receiving the warning banner.
+            // Reset Mailbox mode tracking back to Ultimax and post CMD_SYNC before releasing
+            // C64 /RESET so the rebooting Launcher completes its initial sync handshake before
+            // receiving the warning banner.
+            self.mailbox.reset_mode_to_ultimax();
             let pending = self.mailbox.post(cmd::SYNC);
             host.restore_bus();
             self.phase = Phase::WaitRecoverySync {
@@ -1578,5 +1610,155 @@ mod tests {
             assert_eq!(count, 3);
             assert!(path.starts_with(b"/ "));
         }
+    }
+
+    #[test]
+    fn c64_ultimate_internal_reset_resyncs_cleanly_from_active_menu() {
+        let state = KffMenuState::new();
+        let dat = Box::new(DatBuffer::zeroed());
+        let mailbox = Mailbox::new(&state, &dat);
+        mailbox.init();
+        let c64 = VirtualC64::new(mailbox);
+
+        let upd = make_valid_upd(b"Kung Fu Flash/YieAr");
+        let mut host = FakeHost::with_disk(build_fat32_disk(&upd));
+        let mut session = MenuSession::new(mailbox);
+
+        // Initial cold boot: Ultimax writes $87 -> 16K mode, syncs, mounts SD, displays root dir.
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::SYNC));
+        c64.write_io1(reg::CONTROL, 0x87);
+        assert_eq!(c64.read_io1(reg::COMMAND), cmd::SYNC);
+        c64.write_io1(reg::COMMAND, reply::OK);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
+        let _ = c64.read_dir_page();
+        let init_calls_before_reset = host
+            .events
+            .iter()
+            .filter(|ev| matches!(ev, HostEvent::StorageInit(_)))
+            .count();
+
+        // 750-1000 ms post-release: C64 Ultimate issues an internal reset while KFF is in 16K mode.
+        // KERNAL matches virtual CBM80 -> cbm80_cold_start writes $87 to $DE02 -> Launcher waits for CMD_SYNC.
+        c64.write_io1(reg::CONTROL, 0x87);
+
+        // MenuSession must immediately re-post CMD_SYNC and, once acknowledged, redraw DIR_PAGE
+        // without needlessly re-initializing SD storage.
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::SYNC));
+        assert_eq!(c64.read_io1(reg::COMMAND), cmd::SYNC);
+        c64.write_io1(reg::COMMAND, reply::OK);
+
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
+        let init_calls_after_reset = host
+            .events
+            .iter()
+            .filter(|ev| matches!(ev, HostEvent::StorageInit(_)))
+            .count();
+        assert_eq!(init_calls_after_reset, init_calls_before_reset);
+        let (_flags, count, _sel, _page, path, _) = c64.read_dir_page();
+        assert_eq!(count, 3);
+        assert!(path.starts_with(b"/ "));
+    }
+
+    #[test]
+    fn c64_reset_right_after_sync_reply_discards_stale_ok_and_resyncs() {
+        let state = KffMenuState::new();
+        let dat = Box::new(DatBuffer::zeroed());
+        let mailbox = Mailbox::new(&state, &dat);
+        mailbox.init();
+        let c64 = VirtualC64::new(mailbox);
+
+        let upd = make_valid_upd(b"Kung Fu Flash/YieAr");
+        let mut host = FakeHost::with_disk(build_fat32_disk(&upd));
+        let mut session = MenuSession::new(mailbox);
+
+        // Boot #1 enters 16K mode and writes REPLY_OK to CMD_SYNC.
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::SYNC));
+        c64.write_io1(reg::CONTROL, 0x87);
+        c64.write_io1(reg::COMMAND, reply::OK);
+
+        // Before STM32 polls WaitSync, an internal reset hits and Boot #2 hits cbm80_cold_start.
+        c64.write_io1(reg::CONTROL, 0x87);
+
+        // STM32 must discard Boot #1's stale REPLY_OK and post a fresh CMD_SYNC for Boot #2.
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::SYNC));
+        assert_eq!(c64.read_io1(reg::COMMAND), cmd::SYNC);
+        assert!(!host.events.contains(&HostEvent::StorageInit(true)));
+
+        // Boot #2 acknowledges CMD_SYNC and proceeds to mount + DIR_PAGE.
+        c64.write_io1(reg::COMMAND, reply::OK);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
+        assert_eq!(
+            host.events
+                .iter()
+                .filter(|ev| matches!(ev, HostEvent::StorageInit(true)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn c64_reset_during_no_sd_retry_redraws_insert_sd_banner() {
+        let state = KffMenuState::new();
+        let dat = Box::new(DatBuffer::zeroed());
+        let mailbox = Mailbox::new(&state, &dat);
+        mailbox.init();
+        let c64 = VirtualC64::new(mailbox);
+
+        let mut host = FakeHost::empty();
+        let mut session = MenuSession::new(mailbox);
+
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::SYNC));
+        c64.write_io1(reg::CONTROL, 0x87);
+        c64.write_io1(reg::COMMAND, reply::OK);
+
+        // Initial "insert SD card" banner displayed, then session enters deduplicated MountRetry.
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::MESSAGE));
+        assert_eq!(c64.read_banner_ascii(), b"Please insert a FAT16/FAT32 SD card...");
+        c64.write_io1(reg::COMMAND, reply::OK);
+        assert_eq!(
+            session.step(&mut host),
+            SessionStep::MountRetry {
+                delay_ms: MOUNT_RETRY_DELAY_MS
+            }
+        );
+
+        // Internal reset wipes C64 screen; cbm80_cold_start signals STM32.
+        c64.write_io1(reg::CONTROL, 0x87);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::SYNC));
+        c64.write_io1(reg::COMMAND, reply::OK);
+
+        // After resync, last_state resets to 0 so the banner is re-sent onto the fresh C64 screen.
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::MESSAGE));
+        assert_eq!(c64.read_banner_ascii(), b"Please insert a FAT16/FAT32 SD card...");
+    }
+
+    #[test]
+    fn c64_reset_during_upd_confirm_cancels_safely_and_returns_to_browser() {
+        let state = KffMenuState::new();
+        let dat = Box::new(DatBuffer::zeroed());
+        let mailbox = Mailbox::new(&state, &dat);
+        mailbox.init();
+        let c64 = VirtualC64::new(mailbox);
+
+        let upd = make_valid_upd(b"Kung Fu Flash/YieAr");
+        let mut host = FakeHost::with_disk(build_fat32_disk(&upd));
+        let mut session = MenuSession::new(mailbox);
+
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::SYNC));
+        c64.write_io1(reg::CONTROL, 0x87);
+        c64.write_io1(reg::COMMAND, reply::OK);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
+        let _ = c64.read_dir_page();
+
+        // Select the .UPD file (row 1) -> enters WaitUpdConfirm.
+        c64.select_row(1);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::UPD_CONFIRM));
+
+        // C64 resets before confirming -> must resync and return to DIR_PAGE without flashing.
+        c64.write_io1(reg::CONTROL, 0x87);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::SYNC));
+        c64.write_io1(reg::COMMAND, reply::OK);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
+        assert!(host.flashed_image.is_none());
     }
 }

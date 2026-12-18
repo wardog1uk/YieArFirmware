@@ -21,11 +21,31 @@ EASYFLASH_16K     = $07
         .segment "LOWCODE"
 fw_compat_marker:
         .asciiz "Kung Fu Flash/YieAr"
+        .assert (* - fw_compat_marker) = 20, error, "fw_compat_marker must be 20 bytes"
+
+; ------------------------------------------------------------------------
+; 0x0014..0x001C: Virtual CBM80 cartridge autostart header
+; KffMenuState remaps C64 $8000..$8008 reads here so a C64-side reset while
+; in 16K mode (e.g. Commodore 64 Ultimate's post-release internal reset)
+; re-enters the Launcher cleanly while 0x0000..0x0013 stays untouched for .upd.
+; ------------------------------------------------------------------------
+cbm80_header:
+        .word cbm80_cold_start
+        .word cbm80_warm_start
+        .byte $C3, $C2, $CD, $38, $30   ; "CBM80"
 
 ; ------------------------------------------------------------------------
 ; 16K Cartridge Startup
 ; ------------------------------------------------------------------------
         .segment "CODE"
+cbm80_cold_start:
+        sei
+        ldx #$FF
+        txs
+        cld
+        lda #(EASYFLASH_16K | EASYFLASH_LED)
+        sta EASYFLASH_CONTROL           ; Signal 16K-mode C64 reset to STM32
+
 cold_start:
         ldx #$00
         stx $D016               ; 38 columns during init
@@ -47,6 +67,15 @@ cold_start:
 
 halt_loop:
         jmp halt_loop
+
+; Safe KERNAL NMI/RESTORE handler (KERNAL $FE47 pushed A, X, Y before JMP ($8002))
+cbm80_warm_start:
+        pla
+        tay
+        pla
+        tax
+        pla
+        rti
 
 ; Fast replacement for KERNAL $FF87
 init_memory:
