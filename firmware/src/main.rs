@@ -163,7 +163,7 @@ impl MenuHost for Stm32Host {
 #[no_mangle]
 pub extern "C" fn kff_main() -> ! {
     clock::configure_system_clocks();
-    gpio::init_safe_pins();
+    gpio::init_safe_pins(LAUNCHER_CART_CTRL);
 
     let _warm_menu_boot = memory::take_menu_signature();
     let _ = core::hint::black_box(memory::CRT_RAM_BUF.as_ptr());
