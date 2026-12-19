@@ -98,6 +98,14 @@ pub trait MenuHost: BlockDevice {
 
     /// Sleeps `ms` milliseconds (invoked only by [`MenuSession::run`] on [`SessionStep::MountRetry`]).
     fn delay_ms(&mut self, _ms: u32) {}
+
+    /// Re-measures live `PHI2` and updates `TIM1`/`DWT` bus timing after a C64-side reset
+    /// (for example after an FPGA C64 switches its clock from NTSC to PAL during cold boot).
+    fn recalibrate_bus_clock(&mut self) {}
+
+    /// Periodic idle hook invoked by [`MenuSession::run`] while waiting for a **Launcher** reply
+    /// (e.g., to track live PAL/NTSC clock switches on FPGA C64s).
+    fn poll_idle(&mut self) {}
 }
 
 /// Outcome of one non-blocking [`MenuSession::step`] advancement.
@@ -198,7 +206,7 @@ impl<'a> MenuSession<'a> {
     pub fn run<H: MenuHost>(&mut self, host: &mut H) -> MenuExit {
         loop {
             match self.step(host) {
-                SessionStep::WaitingReply(_) => {}
+                SessionStep::WaitingReply(_) => host.poll_idle(),
                 SessionStep::MountRetry { delay_ms } => host.delay_ms(delay_ms),
                 SessionStep::Exited(exit) => return exit,
             }
@@ -216,6 +224,7 @@ impl<'a> MenuSession<'a> {
         if !matches!(self.phase, Phase::Start | Phase::Exited(_))
             && self.mailbox.take_resync_requested()
         {
+            host.recalibrate_bus_clock();
             let pending = self.mailbox.post(cmd::SYNC);
             self.phase = match self.phase {
                 Phase::WaitSync(_) => Phase::WaitSync(pending),
@@ -846,6 +855,7 @@ mod tests {
         DisableBus,
         RestoreBus,
         AssertC64Reset,
+        RecalibrateBusClock,
         ProgramUpd(bool),
     }
 
@@ -967,6 +977,10 @@ mod tests {
 
         fn delay_ms(&mut self, ms: u32) {
             self.delay_calls.push(ms);
+        }
+
+        fn recalibrate_bus_clock(&mut self) {
+            self.push_event(HostEvent::RecalibrateBusClock);
         }
     }
 
@@ -1641,9 +1655,10 @@ mod tests {
         // KERNAL matches virtual CBM80 -> cbm80_cold_start writes $87 to $DE02 -> Launcher waits for CMD_SYNC.
         c64.write_io1(reg::CONTROL, 0x87);
 
-        // MenuSession must immediately re-post CMD_SYNC and, once acknowledged, redraw DIR_PAGE
-        // without needlessly re-initializing SD storage.
+        // MenuSession must recalibrate the bus clock, immediately re-post CMD_SYNC, and once
+        // acknowledged, redraw DIR_PAGE without needlessly re-initializing SD storage.
         assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::SYNC));
+        assert!(host.events.contains(&HostEvent::RecalibrateBusClock));
         assert_eq!(c64.read_io1(reg::COMMAND), cmd::SYNC);
         c64.write_io1(reg::COMMAND, reply::OK);
 

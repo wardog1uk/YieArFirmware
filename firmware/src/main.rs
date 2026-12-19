@@ -5,7 +5,7 @@ mod boot;
 mod memory;
 
 use core::panic::PanicInfo;
-use kff_core::bus::{CartControlUpdate, CartMode, VideoStandard};
+use kff_core::bus::{CartControlUpdate, CartMode, ClockStandardTracker};
 use kff_core::fat::{BlockDevice, FatError};
 use kff_core::mappers::kff_menu::{KffMenuState, Mailbox};
 use kff_core::memory_map::LAUNCHER_SIZE;
@@ -95,7 +95,7 @@ pub unsafe extern "C" fn kff_menu_bus_handler() {
 
 struct Stm32Host {
     sd: SdioCard,
-    video_standard: VideoStandard,
+    clock_tracker: ClockStandardTracker,
     phi2_offset: i8,
 }
 
@@ -123,7 +123,7 @@ impl MenuHost for Stm32Host {
 
     fn bus_info(&self) -> BusInfo {
         BusInfo {
-            video_standard: self.video_standard,
+            video_standard: self.clock_tracker.current(),
             phi2_ticks: c64_bus::phi2_period_ticks(),
             phi2_offset: self.phi2_offset,
         }
@@ -135,7 +135,8 @@ impl MenuHost for Stm32Host {
 
     fn restore_bus(&mut self) {
         c64_bus::set_cart_control(LAUNCHER_CART_CTRL);
-        self.video_standard = c64_bus::enable_bus_and_release_reset(self.phi2_offset);
+        let std = c64_bus::enable_bus_and_release_reset(self.phi2_offset);
+        self.clock_tracker.reset(std);
     }
 
     fn assert_c64_reset(&mut self) {
@@ -154,6 +155,19 @@ impl MenuHost for Stm32Host {
     fn delay_ms(&mut self, ms: u32) {
         clock::delay_ms(ms);
     }
+
+    fn recalibrate_bus_clock(&mut self) {
+        if let Some(std) = c64_bus::sample_video_standard_live() {
+            self.clock_tracker.reset(std);
+            c64_bus::apply_bus_timing_live(std, self.phi2_offset);
+        }
+    }
+
+    fn poll_idle(&mut self) {
+        if let Some(new_std) = self.clock_tracker.observe(c64_bus::phi2_period_ticks()) {
+            c64_bus::apply_bus_timing_live(new_std, self.phi2_offset);
+        }
+    }
 }
 
 /// Milestone 2 entrypoint:
@@ -166,7 +180,7 @@ pub extern "C" fn kff_main() -> ! {
     gpio::init_safe_pins(LAUNCHER_CART_CTRL);
 
     let _warm_menu_boot = memory::take_menu_signature();
-    let _ = core::hint::black_box(memory::CRT_RAM_BUF.as_ptr());
+    memory::stage_launcher_rom_in_ccmram();
 
     MAILBOX.init();
     c64_bus::init_interface(kff_menu_bus_handler, LAUNCHER_CART_CTRL);
@@ -176,7 +190,7 @@ pub extern "C" fn kff_main() -> ! {
     let video_standard = c64_bus::enable_bus_and_release_reset(phi2_offset);
     let mut host = Stm32Host {
         sd: SdioCard::new(),
-        video_standard,
+        clock_tracker: ClockStandardTracker::new(video_standard),
         phi2_offset,
     };
 
