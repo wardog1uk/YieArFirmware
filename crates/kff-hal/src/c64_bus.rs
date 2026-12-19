@@ -6,8 +6,17 @@ use core::sync::atomic::{compiler_fence, Ordering};
 
 use kff_core::bus::{
     classify_mean_phi2_period, classify_video_standard, compute_bus_timing, ctrl,
-    is_valid_phi2_period, CartControlUpdate, VideoStandard, WRITE_SAMPLE_LEAD,
+    is_valid_phi2_period, CartControlUpdate, VideoStandard, VALID_PHI2_MAX_TICKS,
+    WRITE_SAMPLE_LEAD,
 };
+
+/// Hardware-timed upper bound (in 168 MHz `DWT->CYCCNT` ticks, ~1.25 µs) for waiting on the
+/// `PHI2` (`PA8`) falling edge after driving `D0..D7`.
+///
+/// Strictly exceeds a full valid PAL `PHI2` period (`VALID_PHI2_MAX_TICKS = 170`) so it can never
+/// expire before a real `PHI2` falling edge — even if the ISR entered late — while still
+/// preventing priority-0 `TIM1_CC` from wedging if `PHI2` stalls high during power-off or PLL reset.
+const PHI2_FALL_TIMEOUT_TICKS: u32 = (VALID_PHI2_MAX_TICKS as u32) + 40;
 use kff_core::memory_map::SRAM1_BASE;
 
 use crate::clock::delay_us;
@@ -233,7 +242,7 @@ pub fn wait_valid_clock() -> VideoStandard {
         delay_us(2);
     }
     gpio::led_on();
-    classify_mean_phi2_period(ccr1_sum, SAMPLES)
+    classify_mean_phi2_period(ccr1_sum, SAMPLES).unwrap_or(VideoStandard::Pal)
 }
 
 /// Atomically disables the `TIM1` C64 bus interrupt, clears any pending NVIC request, and
@@ -316,7 +325,7 @@ pub fn sample_video_standard_live() -> Option<VideoStandard> {
             sum += u32::from(ccr1);
             valid_count += 1;
             if valid_count == TARGET_SAMPLES {
-                return Some(classify_mean_phi2_period(sum, TARGET_SAMPLES));
+                return classify_mean_phi2_period(sum, TARGET_SAMPLES);
             }
         }
         delay_us(4);
@@ -400,18 +409,14 @@ pub unsafe fn run_cpu_bus_cycle<M: CpuBusMapper>(mapper: &mut M) {
         data_bus_write(byte);
         mapper.on_read_complete(control, addr);
         // Hold D0..D7 across the PHI2 (PA8) falling edge so low-capacitance FPGA expansion ports
-        // (e.g., Commodore 64 Ultimate) always observe positive data hold time (t_DHR >= 10 ns),
-        // while releasing ~20-45 ns after PHI2 falls regardless of PAL/NTSC or cycle jitter.
-        let mut guard = 32u32;
-        loop {
-            if (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0 {
-                break;
-            }
-            guard -= 1;
-            if guard == 0 {
-                break;
-            }
-        }
+        // (e.g., Commodore 64 Ultimate) always observe positive data hold time (t_DHR >= 10 ns).
+        // Bounded by the 168 MHz DWT cycle counter (> a full valid PHI2 period from drive start)
+        // rather than a compiler-dependent loop count so it cannot expire early before a valid
+        // falling edge, while still releasing cleanly if PHI2 stalls high.
+        let start = read_reg(scs::DWT_CYCCNT);
+        while (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) != 0
+            && read_reg(scs::DWT_CYCCNT).wrapping_sub(start) < PHI2_FALL_TIMEOUT_TICKS
+        {}
         data_bus_input();
     }
 }
