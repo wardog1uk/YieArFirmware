@@ -109,61 +109,6 @@ pub const fn classify_mean_phi2_period(ccr1_sum: u32, sample_count: u32) -> Opti
     Some(classify_video_standard(mean))
 }
 
-/// Number of consecutive opposing valid `TIM1->CCR1` polls required before switching video
-/// standard live (~1-2 ms in thread mode), filtering out single-cycle clock jitter while
-/// locking quickly onto a real PAL/NTSC clock reconfiguration (e.g., Commodore 64 Ultimate).
-pub const VIDEO_STD_HYSTERESIS_POLLS: u16 = 1024;
-
-/// Hysteresis tracker that detects live PAL <-> NTSC clock transitions without reacting to
-/// transient `PHI2` jitter or out-of-range PLL re-lock glitches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClockStandardTracker {
-    current: VideoStandard,
-    mismatch_streak: u16,
-}
-
-impl ClockStandardTracker {
-    pub const fn new(initial: VideoStandard) -> Self {
-        Self {
-            current: initial,
-            mismatch_streak: 0,
-        }
-    }
-
-    #[inline(always)]
-    pub const fn current(&self) -> VideoStandard {
-        self.current
-    }
-
-    /// Explicitly sets the tracked standard (e.g., after a bus restore or post-reset recalibration)
-    /// and resets any in-progress hysteresis streak.
-    pub fn reset(&mut self, std: VideoStandard) {
-        self.current = std;
-        self.mismatch_streak = 0;
-    }
-
-    /// Feeds one live `TIM1->CCR1` reading. Returns `Some(new_std)` only when `new_std` has been
-    /// observed continuously for [`VIDEO_STD_HYSTERESIS_POLLS`] valid readings.
-    #[inline]
-    pub fn observe(&mut self, ccr1_ticks: u16) -> Option<VideoStandard> {
-        if !is_valid_phi2_period(ccr1_ticks) {
-            return None;
-        }
-        let live_std = classify_video_standard(ccr1_ticks);
-        if live_std != self.current {
-            self.mismatch_streak = self.mismatch_streak.saturating_add(1);
-            if self.mismatch_streak >= VIDEO_STD_HYSTERESIS_POLLS {
-                self.current = live_std;
-                self.mismatch_streak = 0;
-                return Some(live_std);
-            }
-        } else {
-            self.mismatch_streak = 0;
-        }
-        None
-    }
-}
-
 pub const fn clamp_phi2_offset(offset: i8) -> i8 {
     if offset > PHI2_OFFSET_MAX {
         PHI2_OFFSET_MAX
@@ -255,38 +200,5 @@ mod tests {
             classify_mean_phi2_period(256 * 163, 256),
             Some(VideoStandard::Ntsc)
         );
-    }
-
-    #[test]
-    fn clock_standard_tracker_filters_jitter_and_switches_on_sustained_change() {
-        let mut tracker = ClockStandardTracker::new(VideoStandard::Pal);
-
-        // Occasional dips to 166 (< 167) on a PAL clock must never trigger a switch.
-        for _ in 0..10 {
-            for _ in 0..50 {
-                assert_eq!(tracker.observe(166), None);
-            }
-            assert_eq!(tracker.observe(168), None);
-        }
-        assert_eq!(tracker.current(), VideoStandard::Pal);
-
-        // Out-of-range PLL glitch samples are ignored without flipping the standard.
-        assert_eq!(tracker.observe(0x0085), None);
-        assert_eq!(tracker.observe(0x0F6E), None);
-        assert_eq!(tracker.current(), VideoStandard::Pal);
-
-        // Sustained NTSC (163) switches cleanly on the 1024th consecutive valid reading.
-        for _ in 0..(VIDEO_STD_HYSTERESIS_POLLS - 1) {
-            assert_eq!(tracker.observe(163), None);
-        }
-        assert_eq!(tracker.observe(163), Some(VideoStandard::Ntsc));
-        assert_eq!(tracker.current(), VideoStandard::Ntsc);
-
-        // Sustained PAL (168) switches back to PAL.
-        for _ in 0..(VIDEO_STD_HYSTERESIS_POLLS - 1) {
-            assert_eq!(tracker.observe(168), None);
-        }
-        assert_eq!(tracker.observe(168), Some(VideoStandard::Pal));
-        assert_eq!(tracker.current(), VideoStandard::Pal);
     }
 }

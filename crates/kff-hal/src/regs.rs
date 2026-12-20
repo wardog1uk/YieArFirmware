@@ -372,7 +372,11 @@ pub mod syscfg {
     pub const BASE: u32 = 0x4001_3800;
     pub const MEMRMP: u32 = BASE;
     pub const EXTICR2: u32 = BASE + 0x0C;
+    /// I/O compensation cell control register (ST RM0090 §9.2.7).
+    pub const CMPCR: u32 = BASE + 0x20;
     pub const MEMRMP_SRAM1: u32 = 0x03;
+    pub const CMPCR_CMP_PD: u32 = 1 << 0;
+    pub const CMPCR_READY: u32 = 1 << 8;
 }
 
 /// STM32F405 EXTI registers (`0x4001_3C00`).

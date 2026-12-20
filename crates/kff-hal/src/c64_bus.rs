@@ -9,14 +9,6 @@ use kff_core::bus::{
     is_valid_phi2_period, CartControlUpdate, VideoStandard, VALID_PHI2_MAX_TICKS,
     WRITE_SAMPLE_LEAD,
 };
-
-/// Hardware-timed upper bound (in 168 MHz `DWT->CYCCNT` ticks, ~1.25 µs) for waiting on the
-/// `PHI2` (`PA8`) falling edge after driving `D0..D7`.
-///
-/// Strictly exceeds a full valid PAL `PHI2` period (`VALID_PHI2_MAX_TICKS = 170`) so it can never
-/// expire before a real `PHI2` falling edge — even if the ISR entered late — while still
-/// preventing priority-0 `TIM1_CC` from wedging if `PHI2` stalls high during power-off or PLL reset.
-const PHI2_FALL_TIMEOUT_TICKS: u32 = (VALID_PHI2_MAX_TICKS as u32) + 40;
 use kff_core::memory_map::SRAM1_BASE;
 
 use crate::clock::delay_us;
@@ -25,6 +17,14 @@ use crate::regs::{
     disable_irq, dsb, enable_irq, exti, gpio as g, irq, isb, modify_reg, rcc, read_primask,
     read_reg, scs, syscfg, tim1, write_reg, write_reg16, write_reg8,
 };
+
+/// Hardware-timed upper bound (in 168 MHz `DWT->CYCCNT` ticks, ~1.25 µs) for waiting on the
+/// `PHI2` (`PA8`) falling edge after driving `D0..D7`.
+///
+/// Strictly exceeds a full valid PAL `PHI2` period (`VALID_PHI2_MAX_TICKS = 170`) so it can never
+/// expire before a real `PHI2` falling edge — even if the ISR entered late — while still
+/// preventing priority-0 `TIM1_CC` from wedging if `PHI2` stalls high during power-off or PLL reset.
+pub const PHI2_FALL_TIMEOUT_TICKS: u32 = (VALID_PHI2_MAX_TICKS as u32) + 40;
 
 /// Configures `TIM1` on `PA8` (AF1) to track `PHI2`, applies `initial_ctrl`, installs
 /// `initial_handler` before unmasking `TIM1_CC_IRQn`, and configures `EXTI4` on `PA4`.
@@ -359,13 +359,23 @@ pub trait CpuBusMapper {
     fn on_write(&mut self, control: u32, addr: u16, data: u8);
 }
 
+/// Waits until `DWT->CYCCNT` reaches `DWT->COMP1 - WRITE_SAMPLE_LEAD` (after MOS 6510 write
+/// data `t_MDS` has settled) and samples `D0..D7` from `GPIOC->IDR`.
+///
+/// # Safety
+/// Must be called from a priority-0 `TIM1_CC` handler after `DWT->CYCCNT` has been synced
+/// to `TIM1->CNT` for the current CPU write cycle.
+#[inline(always)]
+pub unsafe fn sample_cpu_write_data() -> u8 {
+    let write_sample = read_reg(scs::DWT_COMP1).wrapping_sub(WRITE_SAMPLE_LEAD);
+    while read_reg(scs::DWT_CYCCNT) < write_sample {}
+    read_reg(g::GPIOC_BASE + g::IDR) as u8
+}
+
 #[cold]
 #[inline(never)]
 unsafe fn finish_cpu_write_cycle<M: CpuBusMapper>(mapper: &mut M, control: u32, addr: u16) {
-    // 6510 write data (t_MDS) settles late in PHI2 high; wait before latching D0..D7.
-    let write_sample = read_reg(scs::DWT_COMP1).wrapping_sub(WRITE_SAMPLE_LEAD);
-    while read_reg(scs::DWT_CYCCNT) < write_sample {}
-    let data = read_reg(g::GPIOC_BASE + g::IDR) as u8;
+    let data = sample_cpu_write_data();
     mapper.on_write(control, addr, data);
 }
 
@@ -385,10 +395,8 @@ pub unsafe fn run_cpu_bus_cycle<M: CpuBusMapper>(mapper: &mut M) {
     let cnt = read_reg(tim1::CNT);
     write_reg(scs::DWT_CYCCNT, cnt);
 
-    // Preload GPIO base pointers before spinning on phi2_high so the critical read path after
-    // phi2_high executes zero literal-pool loads before sampling A0..A15 and control lines.
-    let gpiob_idr = core::hint::black_box((g::GPIOB_BASE + g::IDR) as *const u32);
-    let gpioa_idr = core::hint::black_box((g::GPIOA_BASE + g::IDR) as *const u32);
+    let gpiob_idr = (g::GPIOB_BASE + g::IDR) as *const u32;
+    let gpioa_idr = (g::GPIOA_BASE + g::IDR) as *const u32;
     compiler_fence(Ordering::SeqCst);
 
     // Wait directly on the hardware 168 MHz DWT cycle counter so branch-alignment or
@@ -409,14 +417,32 @@ pub unsafe fn run_cpu_bus_cycle<M: CpuBusMapper>(mapper: &mut M) {
         data_bus_write(byte);
         mapper.on_read_complete(control, addr);
         // Hold D0..D7 across the PHI2 (PA8) falling edge so low-capacitance FPGA expansion ports
-        // (e.g., Commodore 64 Ultimate) always observe positive data hold time (t_DHR >= 10 ns).
-        // Bounded by the 168 MHz DWT cycle counter (> a full valid PHI2 period from drive start)
-        // rather than a compiler-dependent loop count so it cannot expire early before a valid
-        // falling edge, while still releasing cleanly if PHI2 stalls high.
+        // (e.g., Commodore 64 Ultimate) always observe positive data hold time (t_DHR >= 10 ns),
+        // while releasing promptly (~45-75 ns after PHI2 falls) before VIC-II bus activity.
+        //
+        // Unrolling 12 fast PA8 checks (~4 cycles / 24 ns granularity each, spanning ~48 cycles
+        // from data drive past the falling edge) keeps the common-case exit tight without polling
+        // DWT on every iteration, while preserving the hardware-timed 210-tick (~1.25 us) bound
+        // so it can never expire early or wedge if PHI2 stalls high.
         let start = read_reg(scs::DWT_CYCCNT);
-        while (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) != 0
-            && read_reg(scs::DWT_CYCCNT).wrapping_sub(start) < PHI2_FALL_TIMEOUT_TICKS
-        {}
+        loop {
+            if (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || read_reg(scs::DWT_CYCCNT).wrapping_sub(start) >= PHI2_FALL_TIMEOUT_TICKS
+            {
+                break;
+            }
+        }
         data_bus_input();
     }
 }

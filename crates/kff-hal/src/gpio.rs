@@ -4,7 +4,7 @@
 
 use kff_core::bus::{CartControlUpdate, CartMode};
 
-use crate::regs::{gpio, modify_reg, read_reg, write_reg};
+use crate::regs::{gpio, modify_reg, read_reg, syscfg, write_reg};
 
 /// KungFuFlash Rev 1/2 PCB BSRR pin masks (single source shared with `c64_bus`).
 pub mod pins {
@@ -64,9 +64,21 @@ pub fn init_safe_pins(initial_ctrl: CartControlUpdate) {
         write_reg(gpio::GPIOB_BASE + gpio::OSPEEDR, 0);
         write_reg(gpio::GPIOB_BASE + gpio::PUPDR, 0);
 
-        // Data bus PC0..PC7: input; Fast (50 MHz, 0b10) slew rate on PC0..PC7, /GAME (PC14), /EXROM (PC15).
+        // Enable STM32F405 I/O compensation cell (RM0090 §9.2.7; SYSCFG clock enabled in
+        // `clock::configure_system_clocks`) to suppress simultaneous-switching supply/ground
+        // bounce on D0..D7 and SDIO pins.
+        write_reg(syscfg::CMPCR, syscfg::CMPCR_CMP_PD);
+        let mut cmp_guard = 10_000u32;
+        while (read_reg(syscfg::CMPCR) & syscfg::CMPCR_READY) == 0 && cmp_guard > 0 {
+            cmp_guard -= 1;
+        }
+
+        // Data bus PC0..PC7: input; Medium (25 MHz, 0b01) slew rate on PC0..PC7, /GAME (PC14),
+        // /EXROM (PC15). Medium slew (~6–8 ns edges) is >30x faster than the 1 MHz C64 bus while
+        // preventing simultaneous-switching ringing on low-capacitance FPGA expansion ports
+        // (e.g., Commodore 64 Ultimate) from coupling glitches into PA8 (PHI2).
         modify_reg(gpio::GPIOC_BASE + gpio::MODER, 0x0000_FFFF, 0);
-        modify_reg(gpio::GPIOC_BASE + gpio::OSPEEDR, 0xF000_FFFF, 0xA000_AAAA);
+        modify_reg(gpio::GPIOC_BASE + gpio::OSPEEDR, 0xF000_FFFF, 0x5000_5555);
 
         // Control inputs PA0..PA3, PA6..PA7 as inputs; PA4..PA5 buttons as input with pull-down.
         modify_reg(

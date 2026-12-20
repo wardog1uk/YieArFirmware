@@ -28,6 +28,7 @@ pub const CBM80_HEADER_LEN: usize = 9;
 pub const CBM80_SIGNATURE: [u8; 5] = [0xC3, 0xC2, 0xCD, 0x38, 0x30];
 
 /// Interrupt-safe stateful Mailbox backing the C64 Launcher over `$DE00..$DEFF`.
+#[repr(C)]
 pub struct KffMenuState {
     kff_ram: [AtomicU8; 256],
     read_ptr: AtomicU16,
@@ -43,6 +44,11 @@ impl Default for KffMenuState {
 }
 
 impl KffMenuState {
+    /// Byte offset of `kff_ram` within [`KffMenuState`] (guaranteed 0 by `#[repr(C)]`).
+    pub const KFF_RAM_OFFSET: usize = core::mem::offset_of!(Self, kff_ram);
+    /// Byte offset of `read_ptr` within [`KffMenuState`] (`256`).
+    pub const READ_PTR_OFFSET: usize = core::mem::offset_of!(Self, read_ptr);
+
     pub const fn new() -> Self {
         #[allow(clippy::declare_interior_mutable_const)]
         const ZERO: AtomicU8 = AtomicU8::new(0);
@@ -73,8 +79,14 @@ impl KffMenuState {
 
     /// Atomically checks and clears whether the C64 Launcher restarted while already in 16K mode
     /// (for example after an internal reset on a Commodore 64 Ultimate or a C64-side reset).
+    ///
+    /// Uses a relaxed load fast path so steady-state idle polling avoids `dmb`/`ldrexb`/`strexb`
+    /// traffic unless a 16K-mode restart has actually occurred.
     #[inline(always)]
     pub fn take_resync_requested(&self) -> bool {
+        if !self.resync_requested.load(Ordering::Relaxed) {
+            return false;
+        }
         self.resync_requested.swap(false, Ordering::AcqRel)
     }
 
@@ -142,6 +154,27 @@ impl KffMenuState {
         self.set_read_ptr(ptr);
     }
 
+    /// Fast C64 `/IO1` (`$DE00..$DEFF`) read callback returning `(byte, advance_read_fifo)`
+    /// without advancing `read_ptr` yet so the bus ISR can drive `D0..D7` first.
+    #[inline(always)]
+    pub fn on_read_io1_fast(&self, reg_off: u8, dat: &DatBuffer) -> (u8, bool) {
+        if reg_off == reg::DATA {
+            let ptr = self.read_ptr();
+            return (dat.read_u16(ptr), true);
+        }
+        let byte = if !(reg::READ_PTR_LO..=reg::WRITE_PTR_HI).contains(&reg_off) {
+            self.kff_ram[reg_off as usize].load(Ordering::Relaxed)
+        } else {
+            match reg_off {
+                reg::READ_PTR_LO => self.read_ptr() as u8,
+                reg::READ_PTR_HI => (self.read_ptr() >> 8) as u8,
+                reg::WRITE_PTR_LO => self.write_ptr() as u8,
+                _ => (self.write_ptr() >> 8) as u8,
+            }
+        };
+        (byte, false)
+    }
+
     /// Fast C64 bus read callback returning `(byte, advance_read_fifo)` without modifying
     /// `read_ptr` yet, allowing the bus ISR to drive `D0..D7` immediately and call
     /// [`Self::advance_read_ptr`] during the `phi2_low` hold window.
@@ -165,22 +198,7 @@ impl KffMenuState {
         }
 
         if (control & ctrl::IO1) == 0 {
-            let reg_off = (addr & 0xFF) as u8;
-            if reg_off == reg::DATA {
-                let ptr = self.read_ptr();
-                return Some((dat.read_u16(ptr), true));
-            }
-            let byte = if !(reg::READ_PTR_LO..=reg::WRITE_PTR_HI).contains(&reg_off) {
-                self.kff_ram[reg_off as usize].load(Ordering::Relaxed)
-            } else {
-                match reg_off {
-                    reg::READ_PTR_LO => self.read_ptr() as u8,
-                    reg::READ_PTR_HI => (self.read_ptr() >> 8) as u8,
-                    reg::WRITE_PTR_LO => self.write_ptr() as u8,
-                    _ => (self.write_ptr() >> 8) as u8,
-                }
-            };
-            return Some((byte, false));
+            return Some(self.on_read_io1_fast((addr & 0xFF) as u8, dat));
         }
 
         None
@@ -332,6 +350,11 @@ impl<'a> Mailbox<'a> {
     #[inline(always)]
     pub const fn dat(&self) -> &'a DatBuffer {
         self.dat
+    }
+
+    #[inline(always)]
+    pub fn on_read_io1_fast(&self, reg_off: u8) -> (u8, bool) {
+        self.state.on_read_io1_fast(reg_off, self.dat)
     }
 
     #[inline(always)]

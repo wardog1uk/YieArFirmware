@@ -38,12 +38,6 @@ pub fn stage_launcher_rom_in_ccmram() {
     CRT_RAM_BUF.write_slice(0, src);
 }
 
-/// Returns a reference to the 16 KB C64 Launcher ROM staged in zero-wait-state CCMRAM (`0x1000_0000`).
-#[inline(always)]
-pub fn launcher_rom() -> &'static [u8; LAUNCHER_SIZE] {
-    unsafe { &*(CRT_RAM_BUF.as_ptr() as *const [u8; LAUNCHER_SIZE]) }
-}
-
 /// Writes the warm-boot menu marker into the start of `SRAM2_SCRATCH`.
 pub fn set_menu_signature() {
     SCRATCH_BUF.write_slice(0, &MENU_RAM_SIGNATURE);

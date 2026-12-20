@@ -99,13 +99,10 @@ pub trait MenuHost: BlockDevice {
     /// Sleeps `ms` milliseconds (invoked only by [`MenuSession::run`] on [`SessionStep::MountRetry`]).
     fn delay_ms(&mut self, _ms: u32) {}
 
-    /// Re-measures live `PHI2` and updates `TIM1`/`DWT` bus timing after a C64-side reset
-    /// (for example after an FPGA C64 switches its clock from NTSC to PAL during cold boot).
+    /// Re-measures live `PHI2` and updates `TIM1`/`DWT` bus timing at discrete lifecycle
+    /// boundaries (post-sync, post-reset resync, and HW Diagnostics entry/refresh), avoiding
+    /// continuous idle `TIM1`/`APB2` polling.
     fn recalibrate_bus_clock(&mut self) {}
-
-    /// Periodic idle hook invoked by [`MenuSession::run`] while waiting for a **Launcher** reply
-    /// (e.g., to track live PAL/NTSC clock switches on FPGA C64s).
-    fn poll_idle(&mut self) {}
 }
 
 /// Outcome of one non-blocking [`MenuSession::step`] advancement.
@@ -206,7 +203,7 @@ impl<'a> MenuSession<'a> {
     pub fn run<H: MenuHost>(&mut self, host: &mut H) -> MenuExit {
         loop {
             match self.step(host) {
-                SessionStep::WaitingReply(_) => host.poll_idle(),
+                SessionStep::WaitingReply(_) => {}
                 SessionStep::MountRetry { delay_ms } => host.delay_ms(delay_ms),
                 SessionStep::Exited(exit) => return exit,
             }
@@ -224,6 +221,8 @@ impl<'a> MenuSession<'a> {
         if !matches!(self.phase, Phase::Start | Phase::Exited(_))
             && self.mailbox.take_resync_requested()
         {
+            // Recalibrate immediately so a cold-boot NTSC->PAL PLL switch on the C64 Ultimate
+            // updates TIM1/DWT to PAL timing *before* the restarted Launcher polls CMD_SYNC.
             host.recalibrate_bus_clock();
             let pending = self.mailbox.post(cmd::SYNC);
             self.phase = match self.phase {
@@ -247,6 +246,7 @@ impl<'a> MenuSession<'a> {
                 if self.mailbox.poll_reply(pending).is_none() {
                     return SessionStep::WaitingReply(pending.command());
                 }
+                host.recalibrate_bus_clock();
                 self.try_mount(host, 0)
             }
             Phase::WaitResync(pending) => {
@@ -420,7 +420,13 @@ impl<'a> MenuSession<'a> {
         SessionStep::WaitingReply(pending.command())
     }
 
-    fn post_status<H: MenuHost>(&mut self, host: &H, ping_count: u16, last_echo: u8) -> SessionStep {
+    fn post_status<H: MenuHost>(
+        &mut self,
+        host: &mut H,
+        ping_count: u16,
+        last_echo: u8,
+    ) -> SessionStep {
+        host.recalibrate_bus_clock();
         let bus = host.bus_info();
         let pkt = StatusPacket {
             is_ntsc: bus.video_standard == VideoStandard::Ntsc,
@@ -1332,6 +1338,7 @@ mod tests {
         assert_eq!(
             host.events,
             vec![
+                HostEvent::RecalibrateBusClock,
                 HostEvent::StorageInit(true),
                 HostEvent::ReadBatch,
                 HostEvent::AssertC64Reset,
@@ -1369,6 +1376,7 @@ mod tests {
         assert_eq!(
             host.events,
             vec![
+                HostEvent::RecalibrateBusClock,
                 HostEvent::StorageInit(true),
                 HostEvent::ReadBatch,
                 HostEvent::AssertC64Reset,
@@ -1655,10 +1663,21 @@ mod tests {
         // KERNAL matches virtual CBM80 -> cbm80_cold_start writes $87 to $DE02 -> Launcher waits for CMD_SYNC.
         c64.write_io1(reg::CONTROL, 0x87);
 
-        // MenuSession must recalibrate the bus clock, immediately re-post CMD_SYNC, and once
-        // acknowledged, redraw DIR_PAGE without needlessly re-initializing SD storage.
+        // MenuSession must immediately recalibrate the bus clock (updating TIM1/DWT before
+        // the restarted Launcher polls CMD_SYNC) and re-post CMD_SYNC, then redraw DIR_PAGE
+        // once acknowledged without needlessly re-initializing SD storage.
+        let recalibrations_before = host
+            .events
+            .iter()
+            .filter(|&&ev| ev == HostEvent::RecalibrateBusClock)
+            .count();
         assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::SYNC));
-        assert!(host.events.contains(&HostEvent::RecalibrateBusClock));
+        let recalibrations_after = host
+            .events
+            .iter()
+            .filter(|&&ev| ev == HostEvent::RecalibrateBusClock)
+            .count();
+        assert_eq!(recalibrations_after, recalibrations_before + 1);
         assert_eq!(c64.read_io1(reg::COMMAND), cmd::SYNC);
         c64.write_io1(reg::COMMAND, reply::OK);
 
