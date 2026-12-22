@@ -97,6 +97,18 @@ pub const fn classify_video_standard(ccr1_ticks: u16) -> VideoStandard {
     }
 }
 
+/// Classifies PAL vs NTSC from the rounded mean of `sample_count` valid `TIM1->CCR1` readings.
+///
+/// Returns `None` when `sample_count == 0`. Averaging prevents FPGA C64s whose `PHI2` jitters
+/// across the 167-tick boundary from misclassifying PAL as NTSC on a single short cycle.
+pub const fn classify_mean_phi2_period(ccr1_sum: u32, sample_count: u32) -> Option<VideoStandard> {
+    if sample_count == 0 {
+        return None;
+    }
+    let mean = (ccr1_sum.saturating_add(sample_count / 2) / sample_count) as u16;
+    Some(classify_video_standard(mean))
+}
+
 pub const fn clamp_phi2_offset(offset: i8) -> i8 {
     if offset > PHI2_OFFSET_MAX {
         PHI2_OFFSET_MAX
@@ -168,5 +180,25 @@ mod tests {
                 assert!(ws < t.phi2_low, "write sample must precede phi2_low");
             }
         }
+    }
+
+    #[test]
+    fn mean_classification_tolerates_jitter_dips_across_boundary() {
+        // Zero sample count must return None without dividing by zero.
+        assert_eq!(classify_mean_phi2_period(0, 0), None);
+        assert_eq!(classify_mean_phi2_period(168, 0), None);
+
+        // 250 PAL samples at 168 + 6 jitter dips at 166 -> mean = 167.95 -> rounds to 168 (PAL)
+        let pal_sum = 250 * 168 + 6 * 166;
+        assert_eq!(
+            classify_mean_phi2_period(pal_sum, 256),
+            Some(VideoStandard::Pal)
+        );
+
+        // 256 NTSC samples at 163 -> NTSC
+        assert_eq!(
+            classify_mean_phi2_period(256 * 163, 256),
+            Some(VideoStandard::Ntsc)
+        );
     }
 }

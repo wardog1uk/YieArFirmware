@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
+use kff_core::mappers::kff_menu::{CBM80_HEADER_LEN, CBM80_HEADER_OFFSET, CBM80_SIGNATURE};
 use kff_core::memory_map::{
     CCMRAM_CRT_SIZE, CCMRAM_SIZE, FIRMWARE_SIZE, LAUNCHER_SIZE, MIN_STACK_SIZE, SRAM1_DAT_SIZE,
     SRAM2_SIZE, UPD_SIZE,
@@ -208,6 +209,24 @@ fn package_upd(
         return Err(format!(
             "Launcher binary must be exactly {LAUNCHER_SIZE} bytes, got {}",
             launcher_bytes.len()
+        ));
+    }
+
+    // Verify YieArFirmware's virtual CBM80 header at 0x0014..0x001C (remapped to $8000..$8008
+    // by KffMenuState so C64-side resets in 16K mode cleanly re-enter the Launcher).
+    let hdr = &launcher_bytes[CBM80_HEADER_OFFSET..CBM80_HEADER_OFFSET + CBM80_HEADER_LEN];
+    if hdr[4..9] != CBM80_SIGNATURE {
+        return Err(format!(
+            "Launcher missing virtual CBM80 signature at 0x{:04X}: got {:02X?}",
+            CBM80_HEADER_OFFSET + 4,
+            &hdr[4..9]
+        ));
+    }
+    let cold_vec = u16::from_le_bytes([hdr[0], hdr[1]]);
+    let warm_vec = u16::from_le_bytes([hdr[2], hdr[3]]);
+    if !(0x801D..=0xB7FF).contains(&cold_vec) || !(0x801D..=0xB7FF).contains(&warm_vec) {
+        return Err(format!(
+            "Launcher virtual CBM80 vectors out of 16K ROM range: cold=${cold_vec:04X}, warm=${warm_vec:04X}"
         ));
     }
 

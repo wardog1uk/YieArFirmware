@@ -28,10 +28,14 @@ pub static SCRATCH_BUF: SharedBuffer<SRAM2_SIZE> = unsafe { SharedBuffer::uninit
 // SAFETY: Hardware CCMRAM `NOLOAD` region has defined physical bit patterns.
 pub static CRT_RAM_BUF: SharedBuffer<CCMRAM_CRT_SIZE> = unsafe { SharedBuffer::uninit() };
 
-/// Returns a reference to the 16 KB C64 Launcher ROM in Flash Sector 3 (`0x0800_C000`).
-#[inline(always)]
-pub fn launcher_rom() -> &'static [u8; LAUNCHER_SIZE] {
-    unsafe { &*(LAUNCHER_BASE as *const [u8; LAUNCHER_SIZE]) }
+/// Copies the 16 KB C64 Launcher ROM from Flash Sector 3 (`0x0800_C000`) into the lower half of
+/// zero-wait-state `CRT_RAM_BUF` (`0x1000_0000`, dedicated CPU D-bus CCMRAM) so `kff_menu_bus_handler`
+/// never stalls on 5-wait-state Flash D-cache misses during C64 `/ROML`/`/ROMH` read cycles.
+///
+/// Must be called while `TIM1_CC_IRQn` is disabled (before starting the Launcher bus handler).
+pub fn stage_launcher_rom_in_ccmram() {
+    let src = unsafe { &*(LAUNCHER_BASE as *const [u8; LAUNCHER_SIZE]) };
+    CRT_RAM_BUF.write_slice(0, src);
 }
 
 /// Writes the warm-boot menu marker into the start of `SRAM2_SCRATCH`.

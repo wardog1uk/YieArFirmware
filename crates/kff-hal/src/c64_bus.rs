@@ -5,8 +5,9 @@
 use core::sync::atomic::{compiler_fence, Ordering};
 
 use kff_core::bus::{
-    classify_video_standard, compute_bus_timing, ctrl, is_valid_phi2_period, CartControlUpdate,
-    CartMode, VideoStandard, WRITE_SAMPLE_LEAD,
+    classify_mean_phi2_period, classify_video_standard, compute_bus_timing, ctrl,
+    is_valid_phi2_period, CartControlUpdate, VideoStandard, VALID_PHI2_MAX_TICKS,
+    WRITE_SAMPLE_LEAD,
 };
 use kff_core::memory_map::SRAM1_BASE;
 
@@ -16,6 +17,14 @@ use crate::regs::{
     disable_irq, dsb, enable_irq, exti, gpio as g, irq, isb, modify_reg, rcc, read_primask,
     read_reg, scs, syscfg, tim1, write_reg, write_reg16, write_reg8,
 };
+
+/// Hardware-timed upper bound (in 168 MHz `DWT->CYCCNT` ticks, ~1.25 µs) for waiting on the
+/// `PHI2` (`PA8`) falling edge after driving `D0..D7`.
+///
+/// Strictly exceeds a full valid PAL `PHI2` period (`VALID_PHI2_MAX_TICKS = 170`) so it can never
+/// expire before a real `PHI2` falling edge — even if the ISR entered late — while still
+/// preventing priority-0 `TIM1_CC` from wedging if `PHI2` stalls high during power-off or PLL reset.
+pub const PHI2_FALL_TIMEOUT_TICKS: u32 = (VALID_PHI2_MAX_TICKS as u32) + 40;
 
 /// Configures `TIM1` on `PA8` (AF1) to track `PHI2`, applies `initial_ctrl`, installs
 /// `initial_handler` before unmasking `TIM1_CC_IRQn`, and configures `EXTI4` on `PA4`.
@@ -151,19 +160,8 @@ pub fn install_bus_handler(handler: unsafe extern "C" fn()) {
 /// Applies `/GAME`, `/EXROM`, and status LED state in a single atomic `GPIOC->BSRR` store.
 #[inline(always)]
 pub fn set_cart_control(update: CartControlUpdate) {
-    let mode_bits = match update.mode {
-        CartMode::None => pins::PC15_EXROM_HIGH | pins::PC14_GAME_HIGH,
-        CartMode::Mode8k => pins::PC15_EXROM_LOW | pins::PC14_GAME_HIGH,
-        CartMode::Mode16k => pins::PC15_EXROM_LOW | pins::PC14_GAME_LOW,
-        CartMode::Ultimax => pins::PC15_EXROM_HIGH | pins::PC14_GAME_LOW,
-    };
-    let led_bit = if update.led_on {
-        pins::PC13_LED_ON
-    } else {
-        pins::PC13_LED_OFF
-    };
     unsafe {
-        write_reg(g::GPIOC_BASE + g::BSRR, mode_bits | led_bit);
+        write_reg(g::GPIOC_BASE + g::BSRR, gpio::cart_control_bsrr(update));
     }
 }
 
@@ -215,17 +213,25 @@ pub fn video_standard() -> VideoStandard {
     classify_video_standard(phi2_period_ticks())
 }
 
-/// Blocks until 100 consecutive valid `PHI2` clock cycles are observed (blinking LED if absent).
+/// Blocks until 256 consecutive valid `PHI2` clock cycles are observed (blinking LED if absent),
+/// then classifies PAL vs NTSC from the rounded mean `CCR1` period rather than a single sample.
+///
+/// Averaging prevents FPGA C64s whose `PHI2` jitters around ~168 ticks (e.g., Commodore 64
+/// Ultimate `$00A1..$00A9`) from misclassifying PAL as NTSC due to a single short cycle.
 pub fn wait_valid_clock() -> VideoStandard {
+    const SAMPLES: u32 = 256;
     let mut valid_count = 0u32;
+    let mut ccr1_sum = 0u32;
     let mut led_ticks = 0u32;
-    while valid_count < 100 {
+    while valid_count < SAMPLES {
         let sr = unsafe { read_reg(tim1::SR) };
         let ccr1 = phi2_period_ticks();
         if (sr & tim1::SR_CC1IF) == 0 || !is_valid_phi2_period(ccr1) {
             valid_count = 0;
+            ccr1_sum = 0;
         } else {
             valid_count += 1;
+            ccr1_sum += u32::from(ccr1);
         }
 
         led_ticks += 1;
@@ -236,7 +242,7 @@ pub fn wait_valid_clock() -> VideoStandard {
         delay_us(2);
     }
     gpio::led_on();
-    video_standard()
+    classify_mean_phi2_period(ccr1_sum, SAMPLES).unwrap_or(VideoStandard::Pal)
 }
 
 /// Atomically disables the `TIM1` C64 bus interrupt, clears any pending NVIC request, and
@@ -287,6 +293,46 @@ pub fn enable_bus_and_release_reset(phi2_offset: i8) -> VideoStandard {
     std
 }
 
+/// Reprograms `TIM1->CCR3` and `DWT->COMP0..2` live during the idle VIC-II half-cycle
+/// (`TIM1->CNT` in `4..28`) without masking `TIM1_CC_IRQn` or resetting the C64.
+pub fn apply_bus_timing_live(std: VideoStandard, phi2_offset: i8) {
+    let timing = compute_bus_timing(std, phi2_offset);
+    unsafe {
+        loop {
+            let cnt = read_reg(tim1::CNT);
+            if (4..28).contains(&cnt) {
+                break;
+            }
+        }
+        write_reg(tim1::CCR3, timing.ccr3_irq);
+        write_reg(scs::DWT_COMP0, timing.phi2_high);
+        write_reg(scs::DWT_COMP1, timing.phi2_low);
+        write_reg(scs::DWT_COMP2, timing.comp2_offset);
+    }
+}
+
+/// Samples up to 64 valid `TIM1->CCR1` readings in thread mode while `TIM1_CC_IRQn` is active
+/// (without relying on `TIM1->SR.CC1IF`, which the bus ISR clears every cycle) and returns the
+/// classified [`VideoStandard`] from their rounded mean.
+pub fn sample_video_standard_live() -> Option<VideoStandard> {
+    const TARGET_SAMPLES: u32 = 64;
+    const MAX_ATTEMPTS: u32 = 256;
+    let mut valid_count = 0u32;
+    let mut sum = 0u32;
+    for _ in 0..MAX_ATTEMPTS {
+        let ccr1 = phi2_period_ticks();
+        if is_valid_phi2_period(ccr1) {
+            sum += u32::from(ccr1);
+            valid_count += 1;
+            if valid_count == TARGET_SAMPLES {
+                return classify_mean_phi2_period(sum, TARGET_SAMPLES);
+            }
+        }
+        delay_us(4);
+    }
+    None
+}
+
 /// Disables the bus handler and holds the C64 in reset.
 pub fn disable_and_reset() {
     disable_bus();
@@ -313,6 +359,26 @@ pub trait CpuBusMapper {
     fn on_write(&mut self, control: u32, addr: u16, data: u8);
 }
 
+/// Waits until `DWT->CYCCNT` reaches `DWT->COMP1 - WRITE_SAMPLE_LEAD` (after MOS 6510 write
+/// data `t_MDS` has settled) and samples `D0..D7` from `GPIOC->IDR`.
+///
+/// # Safety
+/// Must be called from a priority-0 `TIM1_CC` handler after `DWT->CYCCNT` has been synced
+/// to `TIM1->CNT` for the current CPU write cycle.
+#[inline(always)]
+pub unsafe fn sample_cpu_write_data() -> u8 {
+    let write_sample = read_reg(scs::DWT_COMP1).wrapping_sub(WRITE_SAMPLE_LEAD);
+    while read_reg(scs::DWT_CYCCNT) < write_sample {}
+    read_reg(g::GPIOC_BASE + g::IDR) as u8
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn finish_cpu_write_cycle<M: CpuBusMapper>(mapper: &mut M, control: u32, addr: u16) {
+    let data = sample_cpu_write_data();
+    mapper.on_write(control, addr, data);
+}
+
 /// Executes one cycle-exact C64 CPU half-cycle inside `TIM1_CC_IRQHandler`.
 ///
 /// # Safety
@@ -324,32 +390,59 @@ pub unsafe fn run_cpu_bus_cycle<M: CpuBusMapper>(mapper: &mut M) {
     let phi2_high = read_reg(scs::DWT_COMP0);
     compiler_fence(Ordering::SeqCst);
 
-    // Clear TIM1 interrupt flag early so the next cycle is never delayed
+    // Clear TIM1 interrupt flag early so the next cycle is never delayed.
     write_reg(tim1::SR, 0);
     let cnt = read_reg(tim1::CNT);
     write_reg(scs::DWT_CYCCNT, cnt);
+
+    let gpiob_idr = (g::GPIOB_BASE + g::IDR) as *const u32;
+    let gpioa_idr = (g::GPIOA_BASE + g::IDR) as *const u32;
     compiler_fence(Ordering::SeqCst);
 
     // Wait directly on the hardware 168 MHz DWT cycle counter so branch-alignment or
     // SRAM1 fetch penalties can never cause cumulative overshoot past phi2_high.
     while read_reg(scs::DWT_CYCCNT) < phi2_high {}
-    let addr = read_reg(g::GPIOB_BASE + g::IDR) as u16;
-    let control = read_reg(g::GPIOA_BASE + g::IDR);
+    let addr = core::ptr::read_volatile(gpiob_idr) as u16;
+    let control = core::ptr::read_volatile(gpioa_idr);
     compiler_fence(Ordering::SeqCst);
 
-    if (control & ctrl::WRITE) != 0 {
-        if let Some(byte) = mapper.on_read(control, addr) {
-            data_bus_write(byte);
-            mapper.on_read_complete(control, addr);
-            let phi2_low = read_reg(scs::DWT_COMP1);
-            while read_reg(scs::DWT_CYCCNT) < phi2_low {}
-            data_bus_input();
+    if (control & ctrl::WRITE) == 0 {
+        if mapper.accepts_write(control, addr) {
+            finish_cpu_write_cycle(mapper, control, addr);
         }
-    } else if mapper.accepts_write(control, addr) {
-        // 6510 write data (t_MDS) settles late in PHI2 high; wait before latching D0..D7.
-        let write_sample = read_reg(scs::DWT_COMP1).wrapping_sub(WRITE_SAMPLE_LEAD);
-        while read_reg(scs::DWT_CYCCNT) < write_sample {}
-        let data = read_reg(g::GPIOC_BASE + g::IDR) as u8;
-        mapper.on_write(control, addr, data);
+        return;
+    }
+
+    if let Some(byte) = mapper.on_read(control, addr) {
+        data_bus_write(byte);
+        mapper.on_read_complete(control, addr);
+        // Hold D0..D7 across the PHI2 (PA8) falling edge so low-capacitance FPGA expansion ports
+        // (e.g., Commodore 64 Ultimate) always observe positive data hold time (t_DHR >= 10 ns),
+        // while releasing promptly (~45-75 ns after PHI2 falls) before VIC-II bus activity.
+        //
+        // Unrolling 12 fast PA8 checks (~4 cycles / 24 ns granularity each, spanning ~48 cycles
+        // from data drive past the falling edge) keeps the common-case exit tight without polling
+        // DWT on every iteration, while preserving the hardware-timed 210-tick (~1.25 us) bound
+        // so it can never expire early or wedge if PHI2 stalls high.
+        let start = read_reg(scs::DWT_CYCCNT);
+        loop {
+            if (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || (core::ptr::read_volatile(gpioa_idr) & (1 << 8)) == 0
+                || read_reg(scs::DWT_CYCCNT).wrapping_sub(start) >= PHI2_FALL_TIMEOUT_TICKS
+            {
+                break;
+            }
+        }
+        data_bus_input();
     }
 }
