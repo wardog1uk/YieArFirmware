@@ -406,6 +406,71 @@ static uint8_t handle_dir_page(void)
     }
 }
 
+static uint8_t handle_txt_page(void)
+{
+    uint8_t flags = kff_read_byte();
+    uint8_t count = kff_read_byte();
+    uint8_t page_lo = kff_read_byte();
+    uint8_t page_hi = kff_read_byte();
+    uint16_t disp_page = (uint16_t)((uint16_t)page_lo | ((uint16_t)page_hi << 8)) + 1;
+    uint8_t i, j, key, arrow_col;
+
+    if (count > TXT_PAGE_ROWS) {
+        count = TXT_PAGE_ROWS;
+    }
+    for (i = 0; i < PATH_DISPLAY_WIDTH; ++i) {
+        path_buf[i] = kff_read_byte();
+    }
+
+    clear_screen(COL_WHITE);
+    draw_topbar("TEXT VIEWER", 0, 0);
+
+    put_str_at(1, 1, "File: ", COL_YELLOW, 0);
+    put_raw_scr(1, 7, path_buf, PATH_DISPLAY_WIDTH, COL_WHITE, 0);
+    draw_hline(2, COL_DKGREY);
+
+    if (count == 0) {
+        put_str_at(4, 2, "(empty file)", COL_GREY, 0);
+    } else {
+        for (i = 0; i < count; ++i) {
+            for (j = 0; j < ROW_WIDTH; ++j) {
+                row_buf[j] = kff_read_byte();
+            }
+            put_raw_scr((uint8_t)(3 + i), 1, row_buf, ROW_WIDTH, COL_WHITE, 0);
+        }
+    }
+
+    draw_hline(21, COL_DKGREY);
+    put_str_at(22, 1, "[CRSR/SPC] Page    [B/DEL] Back", COL_CYAN, 0);
+    put_str_at(23, 1, "[R] Reset          Page:", COL_CYAN, 0);
+    if (disp_page < 256) {
+        put_hex8(23, 26, (uint8_t)disp_page, COL_YELLOW);
+        arrow_col = 31;
+    } else {
+        put_hex16(23, 26, disp_page, COL_YELLOW);
+        arrow_col = 33;
+    }
+    if (flags & DIR_FLAG_HAS_PREV) {
+        put_str_at(23, arrow_col, "<", COL_LTGREEN, 0);
+    }
+    if (flags & DIR_FLAG_HAS_NEXT) {
+        put_str_at(23, (uint8_t)(arrow_col + 2), ">", COL_LTGREEN, 0);
+    }
+
+    for (;;) {
+        key = wait_any_key();
+        if ((key == KEY_RIGHT || key == KEY_DOWN || key == ' ') && (flags & DIR_FLAG_HAS_NEXT)) {
+            return REPLY_DIR_NEXT;
+        } else if ((key == KEY_LEFT || key == KEY_UP) && (flags & DIR_FLAG_HAS_PREV)) {
+            return REPLY_DIR_PREV;
+        } else if (key == 'b' || key == 'B' || key == KEY_DEL || key == KEY_STOP) {
+            return REPLY_CANCEL;
+        } else if (key == 'r' || key == 'R') {
+            return REPLY_RESET;
+        }
+    }
+}
+
 void main(void)
 {
     uint8_t cmd;
@@ -441,6 +506,8 @@ void main(void)
             for (;;) {} /* Park cleanly while STM32 erases/flashes and resets */
         } else if (cmd == CMD_STATUS) {
             last_reply = handle_status_screen();
+        } else if (cmd == CMD_TXT_PAGE) {
+            last_reply = handle_txt_page();
         } else {
             last_reply = REPLY_OK;
         }

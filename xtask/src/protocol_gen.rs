@@ -8,7 +8,7 @@ use std::path::Path;
 use kff_core::protocol::{
     cmd, dir_flags, reply, StatusPacket, FW_VERSION_BYTE, FW_VERSION_MAJOR, FW_VERSION_MINOR,
     FW_VERSION_PATCH, FW_VERSION_SHORT, KFF_ID_VALUE, MAX_BANNER_LEN, PAGE_ENTRIES,
-    PATH_DISPLAY_WIDTH, ROW_WIDTH,
+    PATH_DISPLAY_WIDTH, ROW_WIDTH, TXT_PAGE_ROWS,
 };
 use kff_core::upd::FW_NAME_SIZE;
 
@@ -59,6 +59,7 @@ pub fn render_c_header() -> String {
 
     writeln!(out, "/* Shared wire & screen layout sizes */").unwrap();
     writeln!(out, "#define PAGE_ENTRIES        {PAGE_ENTRIES}").unwrap();
+    writeln!(out, "#define TXT_PAGE_ROWS       {TXT_PAGE_ROWS}").unwrap();
     writeln!(out, "#define ROW_WIDTH           {ROW_WIDTH}").unwrap();
     writeln!(out, "#define PATH_DISPLAY_WIDTH  {PATH_DISPLAY_WIDTH}").unwrap();
     writeln!(out, "#define MAX_BANNER_LEN      {MAX_BANNER_LEN}").unwrap();
@@ -150,6 +151,7 @@ mod tests {
         // Version and shared size macros must match kff-core.
         assert!(header.contains(&format!("#define FW_VERSION_STR      \"{FW_VERSION_SHORT}\"")));
         assert!(header.contains(&format!("#define FW_VERSION_BYTE     0x{FW_VERSION_BYTE:02X}")));
+        assert!(header.contains(&format!("#define TXT_PAGE_ROWS       {TXT_PAGE_ROWS}")));
         assert!(header.contains(&format!("#define MAX_BANNER_LEN      {MAX_BANNER_LEN}")));
         assert!(header.contains(&format!("#define STATUS_PACKET_SIZE  {}", StatusPacket::SIZE)));
         assert!(header.contains(&format!("#define FW_NAME_SIZE        {FW_NAME_SIZE}")));

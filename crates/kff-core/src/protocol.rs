@@ -57,8 +57,9 @@ pub const FW_VERSION_SHORT: &str =
 /// to force entry into the launcher menu (e.g., when the physical Menu button is pressed).
 pub const MENU_RAM_SIGNATURE: [u8; 12] = *b"YieAr:Menu!\0";
 
-/// Directory browser & banner layout constants shared between STM32 firmware and C64 Launcher.
+/// Directory browser, text viewer & banner layout constants shared between STM32 firmware and C64 Launcher.
 pub const PAGE_ENTRIES: usize = 16;
+pub const TXT_PAGE_ROWS: usize = 18;
 pub const ROW_WIDTH: usize = 38;
 pub const PATH_DISPLAY_WIDTH: usize = 32;
 pub const MAX_BANNER_LEN: usize = 120;
@@ -128,6 +129,8 @@ define_u8_consts! {
         DIR_PAGE = 0x0A;
         /// `.upd` confirmation dialog (`[name_len, name_screen_codes[20]]`).
         UPD_CONFIRM = 0x0B;
+        /// Text file viewer page (`[flags, row_count, page_lo, page_hi, title[32], rows[row_count][38]]`).
+        TXT_PAGE = 0x0C;
         SYNC = 0x55;
         /// Status/diagnostic packet (`[is_ntsc, ccr1_lo, ccr1_hi, phi2_offset, ping_lo, ping_hi, echo, fw_ver]`).
         STATUS = 0x56;

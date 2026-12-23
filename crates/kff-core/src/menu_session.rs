@@ -14,9 +14,10 @@ use crate::memory_map::UPD_SIZE;
 use crate::petscii::ascii_to_screen_code;
 use crate::protocol::{
     cmd, dir_flags, reply, StatusPacket, FW_VERSION_BYTE, MAX_BANNER_LEN, PAGE_ENTRIES,
-    PATH_DISPLAY_WIDTH, ROW_WIDTH,
+    PATH_DISPLAY_WIDTH, ROW_WIDTH, TXT_PAGE_ROWS,
 };
 use crate::shared_buffer::DatBuffer;
+use crate::text::TextPager;
 use crate::upd::{validate_upd, UpdError, FW_NAME_SIZE};
 
 const MAX_DIR_DEPTH: usize = 8;
@@ -152,6 +153,12 @@ enum Phase {
     WaitStatus {
         pending: PendingReply,
         ping_count: u16,
+    },
+    WaitTxtPage {
+        pending: PendingReply,
+        entry_idx: u8,
+        page: u16,
+        has_more: bool,
     },
     WaitUpdConfirm {
         pending: PendingReply,
@@ -339,8 +346,10 @@ impl<'a> MenuSession<'a> {
                                     self.load_dir_page(host)
                                 } else if chosen.kind == FileKind::Upd {
                                     self.begin_upd_selection(host, fat_idx as u8)
+                                } else if chosen.kind == FileKind::Txt {
+                                    self.load_txt_page(host, fat_idx as u8, 0)
                                 } else {
-                                    self.post_warning(b"Milestone 2: select a .UPD or DIR")
+                                    self.post_warning(b"Select a .UPD, .TXT, or DIR")
                                 }
                             } else {
                                 self.load_dir_page(host)
@@ -365,6 +374,28 @@ impl<'a> MenuSession<'a> {
                         let next_ping = ping_count.wrapping_add(1);
                         let next_echo = rx ^ 0x5A;
                         self.post_status(host, next_ping, next_echo)
+                    }
+                    reply::RESET => self.finish(MenuExit::RebootToMenu),
+                    _ => self.load_dir_page(host),
+                }
+            }
+            Phase::WaitTxtPage {
+                pending,
+                entry_idx,
+                page,
+                has_more,
+            } => {
+                let Some(rep) = self.mailbox.poll_reply(pending) else {
+                    return SessionStep::WaitingReply(pending.command());
+                };
+                match rep.code() {
+                    reply::DIR_NEXT => {
+                        let next_page = if has_more { page.saturating_add(1) } else { page };
+                        self.load_txt_page(host, entry_idx, next_page)
+                    }
+                    reply::DIR_PREV => {
+                        let prev_page = page.saturating_sub(1);
+                        self.load_txt_page(host, entry_idx, prev_page)
                     }
                     reply::RESET => self.finish(MenuExit::RebootToMenu),
                     _ => self.load_dir_page(host),
@@ -568,6 +599,62 @@ impl<'a> MenuSession<'a> {
             row0_is_parent,
             fat_count: fat_count as u8,
             has_more,
+        };
+        SessionStep::WaitingReply(pending.command())
+    }
+
+    fn load_txt_page<H: MenuHost>(
+        &mut self,
+        host: &mut H,
+        entry_idx: u8,
+        page: u16,
+    ) -> SessionStep {
+        let Some(vol) = self.volume else {
+            return self.try_mount(host, 0);
+        };
+        let entry = self.entries[entry_idx as usize];
+        let skip_lines = usize::from(page).saturating_mul(TXT_PAGE_ROWS);
+        let mut pager = TextPager::new(skip_lines);
+
+        if vol
+            .stream_file(host, &entry, |chunk| pager.push_chunk(chunk))
+            .is_err()
+        {
+            return self.post_warning(b"SD read error loading TXT");
+        }
+
+        let rendered = pager.finish();
+        let bus = host.bus_info();
+        let mut flags = 0u8;
+        if page > 0 {
+            flags |= dir_flags::HAS_PREV;
+        }
+        if rendered.has_more {
+            flags |= dir_flags::HAS_NEXT;
+        }
+        if bus.video_standard == VideoStandard::Ntsc {
+            flags |= dir_flags::IS_NTSC;
+        }
+        if vol.fat_type == FatType::Fat32 {
+            flags |= dir_flags::IS_FAT32;
+        }
+
+        let title = format_screen_padded::<PATH_DISPLAY_WIDTH>(entry.name_bytes());
+        let [page_lo, page_hi] = page.to_le_bytes();
+
+        let mut tx = self.mailbox.begin_tx();
+        tx.write(&[flags, rendered.row_count as u8, page_lo, page_hi]);
+        tx.write(&title);
+        for row in &rendered.rows[..rendered.row_count] {
+            tx.write(row);
+        }
+        let pending = tx.send(cmd::TXT_PAGE);
+
+        self.phase = Phase::WaitTxtPage {
+            pending,
+            entry_idx,
+            page,
+            has_more: rendered.has_more,
         };
         SessionStep::WaitingReply(pending.command())
     }
@@ -834,6 +921,18 @@ mod tests {
                 rows.push(screen_codes_to_ascii(&self.read_fifo(ROW_WIDTH)));
             }
             (hdr[0], hdr[1], hdr[2], hdr[3], path, rows)
+        }
+
+        fn read_txt_page(&self) -> (u8, u8, u16, Vec<u8>, Vec<Vec<u8>>) {
+            let hdr = self.read_fifo(4);
+            let page_no = u16::from_le_bytes([hdr[2], hdr[3]]);
+            let title = screen_codes_to_ascii(&self.read_fifo(PATH_DISPLAY_WIDTH));
+            let count = hdr[1] as usize;
+            let mut rows = Vec::with_capacity(count);
+            for _ in 0..count {
+                rows.push(screen_codes_to_ascii(&self.read_fifo(ROW_WIDTH)));
+            }
+            (hdr[0], hdr[1], page_no, title, rows)
         }
 
         fn read_upd_confirm_name(&self) -> Vec<u8> {
@@ -1173,10 +1272,10 @@ mod tests {
         assert!(rows[1].starts_with(b"YIEAR.UPD ") && rows[1].ends_with(b"UPD"));
         assert!(rows[2].starts_with(b"DEMO.PRG ") && rows[2].ends_with(b"PRG"));
 
-        // Selecting DEMO.PRG shows Milestone 2 warning and returns to browser
+        // Selecting DEMO.PRG shows unsupported-type warning and returns to browser
         c64.select_row(2);
         assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::WARNING));
-        assert_eq!(c64.read_banner_ascii(), b"Milestone 2: select a .UPD or DIR");
+        assert_eq!(c64.read_banner_ascii(), b"Select a .UPD, .TXT, or DIR");
         c64.write_io1(reg::COMMAND, reply::OK);
         assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
         let _ = c64.read_dir_page();
@@ -1794,5 +1893,107 @@ mod tests {
         c64.write_io1(reg::COMMAND, reply::OK);
         assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
         assert!(host.flashed_image.is_none());
+    }
+
+    #[test]
+    fn txt_viewer_paginates_handles_empty_and_preserves_dir_selection() {
+        let state = KffMenuState::new();
+        let dat = Box::new(DatBuffer::zeroed());
+        let mailbox = Mailbox::new(&state, &dat);
+        mailbox.init();
+        let c64 = VirtualC64::new(mailbox);
+
+        let upd = make_valid_upd(b"Kung Fu Flash/YieAr");
+        let mut disk = build_fat32_disk(&upd);
+
+        // Build a 21-line multi-sector text file across clusters 134..=135 (LBA 135..=136)
+        let mut txt_bytes = Vec::new();
+        for i in 1..=21usize {
+            txt_bytes.extend_from_slice(
+                std::format!("Line {:02}: Yie Ar Firmware text test!\r\n", i).as_bytes(),
+            );
+        }
+        assert!(txt_bytes.len() > 512 && txt_bytes.len() <= 1024);
+        let set_fat = |secs: &mut Vec<[u8; 512]>, clus: u32, val: u32| {
+            let fat_off = (clus as usize) * 4;
+            let lba = 1 + (fat_off / 512);
+            let off = fat_off % 512;
+            secs[lba][off..off + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        set_fat(&mut disk, 134, 135);
+        set_fat(&mut disk, 135, 0x0FFF_FFFF);
+        disk[135].copy_from_slice(&txt_bytes[..512]);
+        disk[136][..txt_bytes.len() - 512].copy_from_slice(&txt_bytes[512..]);
+
+        // Root row 3: README.TXT (cluster 134), row 4: EMPTY.TXT (size 0)
+        write_sfn(
+            &mut disk[3][96..128],
+            b"README  TXT",
+            0x20,
+            134,
+            txt_bytes.len() as u32,
+        );
+        write_sfn(&mut disk[3][128..160], b"EMPTY   TXT", 0x20, 0, 0);
+
+        let mut host = FakeHost::with_disk(disk);
+        let mut session = MenuSession::new(mailbox);
+
+        // Sync -> mount -> root DIR_PAGE (5 entries)
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::SYNC));
+        c64.write_io1(reg::COMMAND, reply::OK);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
+        let (_flags, count, _, _, _, rows) = c64.read_dir_page();
+        assert_eq!(count, 5);
+        assert!(rows[3].starts_with(b"README.TXT ") && rows[3].ends_with(b"TXT"));
+
+        // Open README.TXT (row 3) -> page 0 has 18 lines and HAS_NEXT
+        c64.select_row(3);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::TXT_PAGE));
+        let (flags, rcount, page_no, title, trows) = c64.read_txt_page();
+        assert_ne!(flags & dir_flags::HAS_NEXT, 0);
+        assert_eq!(flags & dir_flags::HAS_PREV, 0);
+        assert_eq!((rcount as usize, page_no), (TXT_PAGE_ROWS, 0));
+        assert!(title.starts_with(b"README.TXT "));
+        assert!(trows[0].starts_with(b"Line 01:"));
+        assert!(trows[TXT_PAGE_ROWS - 1].starts_with(b"Line 18:"));
+
+        // Page forward -> page 1 has lines 19..=21 and HAS_PREV (no HAS_NEXT)
+        c64.write_io1(reg::COMMAND, reply::DIR_NEXT);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::TXT_PAGE));
+        let (flags, rcount, page_no, _, trows) = c64.read_txt_page();
+        assert_ne!(flags & dir_flags::HAS_PREV, 0);
+        assert_eq!(flags & dir_flags::HAS_NEXT, 0);
+        assert_eq!((rcount, page_no), (3, 1));
+        assert!(trows[0].starts_with(b"Line 19:"));
+        assert!(trows[2].starts_with(b"Line 21:"));
+
+        // Page back -> page 0 again
+        c64.write_io1(reg::COMMAND, reply::DIR_PREV);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::TXT_PAGE));
+        let (_flags, rcount, page_no, _, _) = c64.read_txt_page();
+        assert_eq!((rcount as usize, page_no), (TXT_PAGE_ROWS, 0));
+
+        // Exit back to directory -> selection remains on row 3 (README.TXT)
+        c64.write_io1(reg::COMMAND, reply::CANCEL);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
+        let (_flags, _count, selected, _, _, _) = c64.read_dir_page();
+        assert_eq!(selected, 3);
+
+        // Open EMPTY.TXT (row 4) -> 0 rows, neither HAS_PREV nor HAS_NEXT
+        c64.select_row(4);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::TXT_PAGE));
+        let (flags, rcount, page_no, title, _) = c64.read_txt_page();
+        assert_eq!(flags & (dir_flags::HAS_PREV | dir_flags::HAS_NEXT), 0);
+        assert_eq!((rcount, page_no), (0, 0));
+        assert!(title.starts_with(b"EMPTY.TXT "));
+
+        // SD read error while turning page on README.TXT -> warning -> back to browser
+        c64.write_io1(reg::COMMAND, reply::CANCEL);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::DIR_PAGE));
+        let _ = c64.read_dir_page();
+        host.fail_reads = true;
+        c64.select_row(3);
+        assert_eq!(session.step(&mut host), SessionStep::WaitingReply(cmd::WARNING));
+        assert_eq!(c64.read_banner_ascii(), b"SD read error loading TXT");
     }
 }

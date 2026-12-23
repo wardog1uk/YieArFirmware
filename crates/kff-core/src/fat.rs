@@ -677,26 +677,26 @@ impl FatVolume {
         Ok((filled, has_more))
     }
 
-    /// Reads up to `min(entry.size, out.capacity())` bytes sequentially from a file into any
-    /// [`ByteSink`] (`&mut [u8]`, `&mut [u8; N]`, or `&SharedBuffer<N>`).
-    pub fn read_file<D: BlockDevice, W: ByteSink>(
+    /// Streams up to `entry.size` bytes sequentially in <=512-byte chunks to `on_chunk`,
+    /// stopping early when `on_chunk` returns `false`.
+    pub fn stream_file<D: BlockDevice, F: FnMut(&[u8]) -> bool>(
         &self,
         dev: &mut D,
         entry: &DirEntry,
-        mut out: W,
+        mut on_chunk: F,
     ) -> Result<usize, FatError> {
-        let target_len = (entry.size as usize).min(out.capacity());
+        let target_len = entry.size as usize;
         if target_len == 0 {
             return Ok(0);
         }
 
         let mut sec = [0u8; 512];
-        let mut written = 0usize;
+        let mut read_total = 0usize;
         let mut cur = Some(entry.first_cluster);
         let max_clusters = (target_len / (self.sectors_per_cluster as usize * 512)) + 2;
         let mut visited = 0usize;
 
-        while written < target_len {
+        while read_total < target_len {
             let clus = cur.ok_or(FatError::UnexpectedEof)?;
             if visited >= max_clusters {
                 return Err(FatError::CorruptClusterChain);
@@ -705,16 +705,18 @@ impl FatVolume {
 
             let base_lba = self.checked_cluster_to_lba(clus)?;
             for s in 0..self.sectors_per_cluster as u32 {
-                if written >= target_len {
+                if read_total >= target_len {
                     break;
                 }
                 dev.read_sector(base_lba + s, &mut sec)?;
-                let chunk = (target_len - written).min(512);
-                out.write_chunk(written, &sec[..chunk]);
-                written += chunk;
+                let chunk = (target_len - read_total).min(512);
+                read_total += chunk;
+                if !on_chunk(&sec[..chunk]) {
+                    return Ok(read_total);
+                }
             }
 
-            if written < target_len {
+            if read_total < target_len {
                 let next = self.next_cluster(dev, clus)?;
                 if next == Some(clus) || next == Some(entry.first_cluster) {
                     return Err(FatError::CorruptClusterChain);
@@ -723,6 +725,29 @@ impl FatVolume {
             }
         }
 
+        Ok(read_total)
+    }
+
+    /// Reads up to `min(entry.size, out.capacity())` bytes sequentially from a file into any
+    /// [`ByteSink`] (`&mut [u8]`, `&mut [u8; N]`, or `&SharedBuffer<N>`).
+    pub fn read_file<D: BlockDevice, W: ByteSink>(
+        &self,
+        dev: &mut D,
+        entry: &DirEntry,
+        mut out: W,
+    ) -> Result<usize, FatError> {
+        let cap = (entry.size as usize).min(out.capacity());
+        if cap == 0 {
+            return Ok(0);
+        }
+
+        let mut written = 0usize;
+        self.stream_file(dev, entry, |chunk| {
+            let take = chunk.len().min(cap - written);
+            out.write_chunk(written, &chunk[..take]);
+            written += take;
+            written < cap
+        })?;
         Ok(written)
     }
 }

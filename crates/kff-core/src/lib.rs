@@ -11,4 +11,5 @@ pub mod menu_session;
 pub mod petscii;
 pub mod protocol;
 pub mod shared_buffer;
+pub mod text;
 pub mod upd;

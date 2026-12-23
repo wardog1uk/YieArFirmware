@@ -4,7 +4,7 @@
 .exportzp ptr1, ptr2, ptr3, ptr4, tmp1, tmp2, tmp3, tmp4
 .export pusha, popa, pushax, popax, pushw, incsp1, incsp2, incsp4, incsp5, incsp6, incsp7
 .export decsp2, ldax0sp, ldaxysp, ldaxi, ldptr10sp, ldptr1ysp, stax0sp, staxysp
-.export addysp, addeq0sp, addeqysp, incax1, incax2, incax3, incaxy, decaxy, aslax1, shrax4, staspidx, subeq0sp
+.export addysp, addeq0sp, addeqysp, incax1, incax2, incax3, incaxy, decax1, decaxy, aslax1, shrax4, staspidx, subeq0sp
 .export _c64_getin, _c64_chrout
 .export init_c_runtime
 .import __RAM_START__, __RAM_SIZE__
@@ -213,6 +213,14 @@ incaxy:
         bcc @iay_done
         inx
 @iay_done:
+        rts
+
+decax1:
+        sec
+        sbc #$01
+        bcs @da1_done
+        dex
+@da1_done:
         rts
 
 decaxy:

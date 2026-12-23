@@ -18,7 +18,7 @@ extern void prg_soft_reset(void);
 #define SCREEN_RAM ((volatile uint8_t *)0x0400)
 #define COLOR_RAM ((volatile uint8_t *)0xD800)
 
-#define TX_BUF_SIZE 660
+#define TX_BUF_SIZE 800
 #define RX_BUF_SIZE 8
 #define MAX_DIR_DEPTH 4
 
@@ -29,6 +29,7 @@ extern void prg_soft_reset(void);
 #define STATE_UPD_CONFIRM 4
 #define STATE_UPD_FLASHING 5
 #define STATE_STATUS 6
+#define STATE_TXT_PAGE 7
 
 #define KIND_DIR 0
 #define KIND_UPD_OK 1
@@ -62,6 +63,51 @@ static const char *const upd_targets[] = {
     "Kung Fu Flash/YieAr",
     "Kung Fu Flash v1.50",
     "Kung Fu Flash v1.1 "};
+
+static const char *const txt_titles[] = {
+    "README.txt",
+    "CHANGELOG.txt",
+    "NOTES.txt"};
+
+static const char *const txt_contents[] = {
+    "Yie Ar Firmware - Text File Viewer\n"
+    "==================================\n"
+    "\n"
+    "Welcome to the standalone PRG test\n"
+    "build of the C64 Launcher!\n"
+    "\n"
+    "This mock README demonstrates line\n"
+    "wrapping across long paragraphs: lines longer than 38 characters wrap cleanly onto the next row without losing characters.\n"
+    "\n"
+    "Controls:\n"
+    "  CRSR DOWN/RIGHT or SPACE : Next page\n"
+    "  CRSR UP/LEFT             : Prev page\n"
+    "  B, DEL, or RUN/STOP      : Back\n"
+    "  R                        : Reset\n"
+    "\n"
+    "--- Page 2 begins below ---\n"
+    "\n"
+    "Milestone 3 Section 1 adds zero-alloc\n"
+    "FAT16/FAT32 streaming text playback.\n"
+    "\n"
+    "Files of any size can be read directly\n"
+    "from MicroSD without copying the whole\n"
+    "file into the 64 KB DAT_BUFFER.\n"
+    "\n"
+    "End of README.txt.",
+
+    "Yie Ar Firmware Changelog\n"
+    "-------------------------\n"
+    "\n"
+    "v0.2 - Milestone 2:\n"
+    "  * 4-bit SDIO @ 12 MHz\n"
+    "  * FAT16/FAT32 + VFAT LFN browser\n"
+    "  * Bidirectional .UPD updater\n"
+    "\n"
+    "Milestone 3 (in progress):\n"
+    "  * Section 1: .TXT file viewer",
+
+    ""};
 
 static const char *const dir_path_names[] = {
     "",
@@ -106,7 +152,7 @@ static const MockEntry root_entries[] = {
     /* Page 2 */
     {"Elite_1985.d64", KIND_D64, 0},
     {"Wizball.t64", KIND_T64, 0},
-    {"CHANGELOG.txt", KIND_TXT, 0}};
+    {"CHANGELOG.txt", KIND_TXT, 1}};
 
 static const MockEntry firmware_entries[] = {
     {"YieArFirmware_v" FW_VERSION_STR ".upd", KIND_UPD_OK, 0},
@@ -143,7 +189,7 @@ static const MockEntry classic_entries[] = {
 static const MockEntry demos_entries[] = {
     {"Edge_of_Disgrace.d64", KIND_D64, 0},
     {"Deus_Ex_Machina.prg", KIND_PRG, 0},
-    {"NOTES.txt", KIND_TXT, 0}};
+    {"NOTES.txt", KIND_TXT, 2}};
 
 static const MockEntry *const dir_tables[] = {
     root_entries,
@@ -183,6 +229,10 @@ static uint8_t cur_has_more;
 static uint16_t ping_count;
 static uint8_t last_echo;
 static uint8_t mock_last_reply;
+static uint8_t cur_txt_id;
+static uint16_t cur_txt_page;
+static uint8_t cur_txt_has_more;
+static uint8_t txt_line_buf[ROW_WIDTH];
 
 static void tx_reset(void)
 {
@@ -465,6 +515,157 @@ static void queue_dir_page(void)
     mock_cmd = CMD_DIR_PAGE;
 }
 
+static void queue_txt_page(void)
+{
+    const char *src = txt_contents[cur_txt_id];
+    const char *title = txt_titles[cur_txt_id];
+    uint16_t skip = 0;
+    uint16_t p_cnt = cur_txt_page;
+    uint16_t lines_seen = 0;
+    uint8_t row_count = 0;
+    uint8_t has_more = 0;
+    uint8_t col = 0;
+    uint8_t line_has_content = 0;
+    uint8_t flags = DIR_FLAG_IS_FAT32;
+    uint8_t i;
+    const char *p = title;
+
+    while (p_cnt > 0)
+    {
+        skip = (uint16_t)(skip + TXT_PAGE_ROWS);
+        p_cnt--;
+    }
+
+    for (i = 0; i < ROW_WIDTH; ++i)
+    {
+        txt_line_buf[i] = 0x20;
+    }
+
+    /* Reserve 4-byte header + 32-byte title at start of tx_buf, fill rows, then patch header */
+    tx_reset();
+    tx_put(0);
+    tx_put(0);
+    tx_put((uint8_t)(cur_txt_page & 0xFF));
+    tx_put((uint8_t)(cur_txt_page >> 8));
+    for (i = 0; i < PATH_DISPLAY_WIDTH; ++i)
+    {
+        if (*p)
+        {
+            tx_put(c64_petscii_to_scr((uint8_t)*p++));
+        }
+        else
+        {
+            tx_put(0x20);
+        }
+    }
+
+    while (*src)
+    {
+        uint8_t ch = (uint8_t)*src++;
+        if (ch == '\n')
+        {
+            if (lines_seen < skip)
+            {
+                lines_seen++;
+            }
+            else if (row_count < TXT_PAGE_ROWS)
+            {
+                for (i = 0; i < ROW_WIDTH; ++i)
+                {
+                    tx_put(txt_line_buf[i]);
+                }
+                row_count++;
+                lines_seen++;
+            }
+            else
+            {
+                has_more = 1;
+                break;
+            }
+            for (i = 0; i < ROW_WIDTH; ++i)
+            {
+                txt_line_buf[i] = 0x20;
+            }
+            col = 0;
+            line_has_content = 0;
+            continue;
+        }
+
+        if (row_count >= TXT_PAGE_ROWS)
+        {
+            has_more = 1;
+            break;
+        }
+        if (col >= ROW_WIDTH)
+        {
+            if (lines_seen < skip)
+            {
+                lines_seen++;
+            }
+            else if (row_count < TXT_PAGE_ROWS)
+            {
+                for (i = 0; i < ROW_WIDTH; ++i)
+                {
+                    tx_put(txt_line_buf[i]);
+                }
+                row_count++;
+                lines_seen++;
+            }
+            if (row_count >= TXT_PAGE_ROWS)
+            {
+                has_more = 1;
+                break;
+            }
+            for (i = 0; i < ROW_WIDTH; ++i)
+            {
+                txt_line_buf[i] = 0x20;
+            }
+            col = 0;
+        }
+        txt_line_buf[col++] = c64_petscii_to_scr(ch);
+        line_has_content = 1;
+    }
+
+    if (!has_more && line_has_content)
+    {
+        if (lines_seen < skip)
+        {
+            lines_seen++;
+        }
+        else if (row_count < TXT_PAGE_ROWS)
+        {
+            for (i = 0; i < ROW_WIDTH; ++i)
+            {
+                tx_put(txt_line_buf[i]);
+            }
+            row_count++;
+        }
+        else
+        {
+            has_more = 1;
+        }
+    }
+
+    if (cur_txt_page > 0)
+    {
+        flags |= DIR_FLAG_HAS_PREV;
+    }
+    if (has_more)
+    {
+        flags |= DIR_FLAG_HAS_NEXT;
+    }
+    if (is_ntsc)
+    {
+        flags |= DIR_FLAG_IS_NTSC;
+    }
+
+    cur_txt_has_more = has_more;
+    tx_buf[0] = flags;
+    tx_buf[1] = row_count;
+    mock_state = STATE_TXT_PAGE;
+    mock_cmd = CMD_TXT_PAGE;
+}
+
 static void handle_dir_select(uint8_t idx)
 {
     uint8_t dir_id = dir_stack[dir_depth];
@@ -534,9 +735,15 @@ static void handle_dir_select(uint8_t idx)
     {
         queue_banner(CMD_WARNING, STATE_WARNING, "UPD error: missing KFF marker");
     }
+    else if (e->kind == KIND_TXT)
+    {
+        cur_txt_id = e->arg;
+        cur_txt_page = 0;
+        queue_txt_page();
+    }
     else
     {
-        queue_banner(CMD_WARNING, STATE_WARNING, "Milestone 2: select a .UPD or DIR");
+        queue_banner(CMD_WARNING, STATE_WARNING, "Select a .UPD, .TXT, or DIR");
     }
 }
 
@@ -730,6 +937,33 @@ void __fastcall__ kff_write_reply(uint8_t reply)
             ping_count++;
             last_echo = (uint8_t)(rx0 ^ 0x5A);
             queue_status_packet();
+        }
+        else if (reply == REPLY_RESET)
+        {
+            prg_soft_reset();
+        }
+        else
+        {
+            queue_dir_page();
+        }
+    }
+    else if (mock_state == STATE_TXT_PAGE)
+    {
+        if (reply == REPLY_DIR_NEXT)
+        {
+            if (cur_txt_has_more)
+            {
+                cur_txt_page++;
+            }
+            queue_txt_page();
+        }
+        else if (reply == REPLY_DIR_PREV)
+        {
+            if (cur_txt_page > 0)
+            {
+                cur_txt_page--;
+            }
+            queue_txt_page();
         }
         else if (reply == REPLY_RESET)
         {
